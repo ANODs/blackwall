@@ -571,6 +571,10 @@ pub const Local = struct {
         socks: net.Stream,
         /// a connection terminated by the TUN stack
         tun: *tcp.Conn,
+        /// a connection the kernel accepted for us (a router's transparent
+        /// proxy): the application is connected already and expects
+        /// nothing but its data
+        plain: net.Stream,
     },
     /// told already (the tunnel may accept before it dials, to read the
     /// name the application asks for)
@@ -583,6 +587,7 @@ pub const Local = struct {
         switch (l.end) {
             .socks => try socksReply(l.w, 0),
             .tun => |c| try c.accept(),
+            .plain => {},
         }
     }
 
@@ -591,13 +596,14 @@ pub const Local = struct {
         switch (l.end) {
             .socks => socksReply(l.w, code) catch {},
             .tun => |c| c.reject(),
+            .plain => |s| sys.resetOnClose(s.socket.handle),
         }
     }
 
     pub fn waitReadable(l: *Local, ms: u32) bool {
         if (l.r.buffered().len > 0) return true;
         return switch (l.end) {
-            .socks => |s| sys.waitFd(s.socket.handle, false, @intCast(ms)),
+            .socks, .plain => |s| sys.waitFd(s.socket.handle, false, @intCast(ms)),
             .tun => |c| c.waitReadable(ms),
         };
     }
@@ -606,7 +612,7 @@ pub const Local = struct {
     pub fn closeBoth(l: *Local, io: Io) void {
         l.w.flush() catch {};
         switch (l.end) {
-            .socks => |s| s.shutdown(io, .both) catch {},
+            .socks, .plain => |s| s.shutdown(io, .both) catch {},
             .tun => |c| {
                 c.closeWrite();
                 c.shutdownRead();
@@ -618,6 +624,10 @@ pub const Local = struct {
     pub fn reset(l: *Local, io: Io) void {
         switch (l.end) {
             .socks => |s| s.shutdown(io, .both) catch {},
+            .plain => |s| {
+                sys.resetOnClose(s.socket.handle);
+                s.shutdown(io, .both) catch {};
+            },
             .tun => |c| c.abort(),
         }
     }

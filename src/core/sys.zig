@@ -297,6 +297,16 @@ fn unlock64(l: *std.atomic.Value(u32)) void {
     l.store(0, .release);
 }
 
+/// Make closing `fd` send a reset instead of a clean end (SO_LINGER with
+/// no time): how a connection that could not be served is refused once the
+/// kernel has accepted it.
+pub fn resetOnClose(fd: anytype) void {
+    if (comptime windows) return;
+    const Linger = extern struct { onoff: c_int, linger: c_int };
+    const l: Linger = .{ .onoff = 1, .linger = 0 };
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.LINGER, &l, @sizeOf(Linger));
+}
+
 /// Wait until `fd` is readable (or writable); false on timeout.
 pub fn waitFd(fd: c.fd_t, for_write: bool, ms: i32) bool {
     if (comptime windows) return afd.wait(fd, for_write, ms);

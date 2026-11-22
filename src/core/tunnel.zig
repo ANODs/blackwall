@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
+const net = std.Io.net;
 const c = std.c;
 const proxy = @import("proxy.zig");
 const sys = @import("sys.zig");
@@ -99,6 +100,16 @@ pub const Options = struct {
     /// real DNS servers, reached through `bind`
     upstream_dns: []const Endpoint = &.{},
     lookup: ?AppLookup = null,
+    /// where datagrams for the applications go when there is no device
+    /// (`Tunnel.udpIn` is then what brings theirs)
+    udp_sink: ?UdpSink = null,
+};
+
+/// Delivers a datagram to an application: `from` is the address it must
+/// seem to come from, `to` the application's own.
+pub const UdpSink = struct {
+    ctx: *anyopaque,
+    send: *const fn (ctx: *anyopaque, from: Endpoint, to: Endpoint, payload: []const u8) void,
 };
 
 pub const Tunnel = struct {
@@ -128,6 +139,9 @@ pub const Tunnel = struct {
     /// nothing (or a newer flow of the same route, which may go as well).
     main_mutex: Io.Mutex = .init,
     main_conns: std.ArrayList(tcp.Key) = .empty,
+    /// the same for flows that came as sockets (`serveStream`)
+    main_socks: std.ArrayList(net.Stream) = .empty,
+    udp_sink: ?UdpSink = null,
 
     udp_mutex: Io.Mutex = .init,
     udp: std.HashMapUnmanaged(UdpKey, *UdpFlow, UdpKeyContext, 80) = .empty,
@@ -154,6 +168,7 @@ pub const Tunnel = struct {
             .resolver = .{ .gpa = gpa, .io = io, .servers = servers, .bind = opts.bind },
             .dialer = .{ .bind = opts.bind },
             .lookup = opts.lookup,
+            .udp_sink = opts.udp_sink,
             .cfg_arena = .init(gpa),
             .group = .{ .io = io },
         };
@@ -190,6 +205,7 @@ pub const Tunnel = struct {
         t.udp.deinit(t.gpa);
         t.sessions.deinit(t.gpa);
         t.main_conns.deinit(t.gpa);
+        t.main_socks.deinit(t.gpa);
         t.cfg_arena.deinit();
         t.gpa.destroy(t);
     }
@@ -242,6 +258,7 @@ pub const Tunnel = struct {
         const t: *Tunnel = @ptrCast(@alignCast(ctx));
         t.main_mutex.lockUncancelable(t.io);
         for (t.main_conns.items) |key| t.stack.abortKey(key);
+        for (t.main_socks.items) |sock| sock.shutdown(t.io, .both) catch {};
         t.main_mutex.unlock(t.io);
         t.endSessions();
     }
@@ -270,21 +287,32 @@ pub const Tunnel = struct {
         }
     }
 
-    fn holdMain(t: *Tunnel, conn: *tcp.Conn) bool {
+    fn holdMain(t: *Tunnel, local: *const proxy.Local) bool {
         t.main_mutex.lockUncancelable(t.io);
         defer t.main_mutex.unlock(t.io);
-        t.main_conns.append(t.gpa, conn.key) catch return false;
+        switch (local.end) {
+            .tun => |conn| t.main_conns.append(t.gpa, conn.key) catch return false,
+            .plain, .socks => |sock| t.main_socks.append(t.gpa, sock) catch return false,
+        }
         return true;
     }
 
-    fn dropMain(t: *Tunnel, conn: *tcp.Conn) void {
+    fn dropMain(t: *Tunnel, local: *const proxy.Local) void {
         t.main_mutex.lockUncancelable(t.io);
         defer t.main_mutex.unlock(t.io);
-        for (t.main_conns.items, 0..) |x, i| {
-            if (std.meta.eql(x, conn.key)) {
-                _ = t.main_conns.swapRemove(i);
-                return;
-            }
+        switch (local.end) {
+            .tun => |conn| for (t.main_conns.items, 0..) |x, i| {
+                if (std.meta.eql(x, conn.key)) {
+                    _ = t.main_conns.swapRemove(i);
+                    return;
+                }
+            },
+            .plain, .socks => |sock| for (t.main_socks.items, 0..) |x, i| {
+                if (x.socket.handle == sock.socket.handle) {
+                    _ = t.main_socks.swapRemove(i);
+                    return;
+                }
+            },
         }
     }
 
@@ -468,33 +496,55 @@ pub const Tunnel = struct {
     fn tcpWorker(t: *Tunnel, conn: *tcp.Conn) void {
         defer _ = t.workers.fetchSub(1, .acq_rel);
         defer conn.release();
-        var app_buf: [2048]u8 = undefined;
-        const app = t.findApp(false, conn.local(), conn.remote(), &app_buf);
-        const stats = if (app) |a| t.appStats(ownApp(a)) else null;
-
-        const remote = conn.remote();
-        var name_buf: [255]u8 = undefined;
-        var target: proxy.Target = undefined;
-        var name: ?[]const u8 = null;
-        if (dns.isFake(&remote.addr)) {
-            // a fake address from before a restart: make the app resolve again
-            name = t.fake.lookup(&remote.addr, &name_buf) orelse return conn.reject();
-            target = .fromDomain(name.?, remote.port);
-        } else {
-            target = .fromEndpoint(remote);
-        }
-
         var rb: [tls13.min_read_buffer]u8 = undefined;
         var wb: [4096]u8 = undefined;
         var r: tcp.Reader = .init(conn, &rb);
         var w: tcp.Writer = .init(conn, &wb);
         var local: proxy.Local = .{ .r = &r.interface, .w = &w.interface, .end = .{ .tun = conn } };
+        t.carry(&local, conn.local(), conn.remote());
+    }
+
+    /// Carry one connection that the system accepted for us (a router's
+    /// transparent proxy): `client` is the socket, `src` the device it
+    /// came from and `dst` where it was going. Returns when the flow ends;
+    /// the socket stays the caller's to close.
+    pub fn serveStream(t: *Tunnel, client: net.Stream, src: Endpoint, dst: Endpoint) void {
+        if (t.stopping.load(.acquire)) return;
+        _ = t.workers.fetchAdd(1, .acq_rel);
+        defer _ = t.workers.fetchSub(1, .acq_rel);
+        var rb: [tls13.min_read_buffer]u8 = undefined;
+        var wb: [4096]u8 = undefined;
+        var r = client.reader(t.io, &rb);
+        var w = client.writer(t.io, &wb);
+        var local: proxy.Local = .{ .r = &r.interface, .w = &w.interface, .end = .{ .plain = client } };
+        if (!packet.isV4(&dst.addr) and t.blocksIpv6()) return local.refuse(2);
+        t.carry(&local, src, dst);
+    }
+
+    /// One TCP flow from `src` (the application's end) to `remote`, from
+    /// its route to its last byte.
+    fn carry(t: *Tunnel, local: *proxy.Local, src: Endpoint, remote: Endpoint) void {
+        var app_buf: [2048]u8 = undefined;
+        const app = t.findApp(false, src, remote, &app_buf);
+        const stats = if (app) |a| t.appStats(ownApp(a)) else null;
+
+        var name_buf: [255]u8 = undefined;
+        var target: proxy.Target = undefined;
+        var name: ?[]const u8 = null;
+        if (dns.isFake(&remote.addr)) {
+            // a fake address from before a restart: make the app resolve again
+            name = t.fake.lookup(&remote.addr, &name_buf) orelse return local.refuse(4);
+            target = .fromDomain(name.?, remote.port);
+        } else {
+            target = .fromEndpoint(remote);
+        }
+
         // to a real address, where a site's rule could apply: the name is
         // in the application's first bytes, which come only once it is
         // connected
         if (name == null and t.sitesMayDecide(app)) {
             local.ready() catch return;
-            name = sniff(&local);
+            name = sniff(local);
         }
 
         const where = t.decide(app, name);
@@ -507,9 +557,9 @@ pub const Tunnel = struct {
             .meters = .{ &t.meter, if (stats) |s| &s.meter else null, if (where.main) &mine else null },
             .stop = &t.stopping,
         };
-        const held = where.main and t.holdMain(conn);
-        flow.run(&local, &target, &ob) catch {};
-        if (held) t.dropMain(conn);
+        const held = where.main and t.holdMain(local);
+        flow.run(local, &target, &ob) catch {};
+        if (held) t.dropMain(local);
         if (where.main and !t.stopping.load(.acquire)) {
             if (mine.fault.load(.monotonic) != .none) {
                 t.group.report(.dial_failed);
@@ -519,6 +569,34 @@ pub const Tunnel = struct {
                 t.group.report(.empty);
             }
         }
+    }
+
+    /// A datagram for an application: through the device's stack, or the
+    /// sink of a tunnel without one.
+    fn sendUdp(t: *Tunnel, from: Endpoint, to: Endpoint, payload: []const u8) void {
+        if (t.udp_sink) |k| k.send(k.ctx, from, to, payload) else t.stack.sendUdp(from, to, payload);
+    }
+
+    /// A datagram from an application that did not come through the
+    /// device (see `Options.udp_sink`).
+    pub fn udpIn(t: *Tunnel, src: Endpoint, dst: Endpoint, payload: []const u8) void {
+        onUdp(t, src, dst, payload);
+    }
+
+    /// Answer a DNS query asked of us on a socket (a router is its
+    /// network's resolver): a fake address, or what the real resolver
+    /// says. Blocks while that one is asked. Null: no answer.
+    pub fn dnsAnswer(t: *Tunnel, query: []const u8, out: []u8) ?usize {
+        const verdict: dns.Verdict = blk: {
+            t.cfg_mutex.lockUncancelable(t.io);
+            defer t.cfg_mutex.unlock(t.io);
+            if (!t.cfg.fake_dns) break :blk .forward;
+            break :blk dns.answerLocally(&t.fake, query, out, t.cfg.dns_exclusions);
+        };
+        return switch (verdict) {
+            .answered => |n| if (n > 0) n else null,
+            .forward => t.resolver.forward(query, out) catch null,
+        };
     }
 
     // ------------------------------------------------------------ UDP
@@ -546,7 +624,7 @@ pub const Tunnel = struct {
             break :blk dns.answerLocally(&t.fake, query, &out, t.cfg.dns_exclusions);
         };
         switch (verdict) {
-            .answered => |n| if (n > 0) t.stack.sendUdp(dst, src, out[0..n]),
+            .answered => |n| if (n > 0) t.sendUdp(dst, src, out[0..n]),
             .forward => {
                 if (t.dns_inflight.load(.acquire) >= 32) return; // the app will retry
                 const copy = t.gpa.dupe(u8, query) catch return;
@@ -566,7 +644,7 @@ pub const Tunnel = struct {
         defer t.gpa.free(query);
         var out: [1500]u8 = undefined;
         const n = t.resolver.forward(query, &out) catch return;
-        if (!t.stopping.load(.acquire)) t.stack.sendUdp(dst, src, out[0..n]);
+        if (!t.stopping.load(.acquire)) t.sendUdp(dst, src, out[0..n]);
     }
 
     const UdpKey = struct { app: Endpoint, remote: Endpoint };
@@ -719,7 +797,7 @@ pub const Tunnel = struct {
             };
             if (n > 0) {
                 f.last_ms.store(t.nowMs(), .monotonic);
-                t.stack.sendUdp(f.key.remote, f.key.app, buf[0..n]);
+                t.sendUdp(f.key.remote, f.key.app, buf[0..n]);
                 _ = t.meter.down.fetchAdd(n, .monotonic);
                 if (f.stats) |st| _ = st.meter.down.fetchAdd(n, .monotonic);
             }
@@ -1001,7 +1079,7 @@ pub const Tunnel = struct {
                 };
                 x.last_ms.store(t.nowMs(), .monotonic);
                 const src = x.sourceFor(d.from) orelse continue;
-                t.stack.sendUdp(src, x.app, d.payload);
+                t.sendUdp(src, x.app, d.payload);
                 f.down(d.payload.len);
             }
         }
@@ -1416,4 +1494,87 @@ test "tunnel: IPv6 block refuses flows to IPv6 addresses, and only those" {
     try std.testing.expectEqual(1, t.udp.count());
     var keys = t.udp.keyIterator();
     try std.testing.expect(packet.isV4(&keys.next().?.remote.addr));
+}
+
+test "tunnel: a socket the system accepted is routed by its device, carried, refused when blocked" {
+    if (windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    // the site: answers what it is sent, once, and ends
+    const here: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var site = try here.listen(io, .{ .reuse_address = true });
+    defer site.deinit(io);
+    const Site = struct {
+        fn run(s: *net.Server, i: Io) void {
+            const conn = s.accept(i) catch return;
+            defer conn.close(i);
+            var buf: [64]u8 = undefined;
+            const n = c.read(conn.socket.handle, &buf, buf.len);
+            if (n <= 0) return;
+            _ = c.write(conn.socket.handle, "re:", 3);
+            _ = c.write(conn.socket.handle, &buf, @intCast(n));
+        }
+    };
+    const site_thread = try std.Thread.spawn(.{}, Site.run, .{ &site, io });
+    defer site_thread.join();
+
+    // devices are told apart by their address, as a router does by MAC
+    const Devices = struct {
+        fn find(_: *anyopaque, _: bool, local: Endpoint, _: Endpoint, buf: []u8) ?[]u8 {
+            const id = if (local.addr[15] == 7) "aa:aa:aa:aa:aa:07" else "bb:bb:bb:bb:bb:08";
+            @memcpy(buf[0..id.len], id);
+            return buf[0..id.len];
+        }
+    };
+    var ctx: u8 = 0;
+    const t = try Tunnel.create(std.testing.allocator, io, .{ .lookup = .{ .ctx = &ctx, .find = Devices.find } });
+    defer t.destroy();
+    try t.setConfig(.{
+        .default = .block,
+        .rules = &.{.{ .app = "aa:aa:aa:aa:aa:07", .choice = .direct }},
+    });
+    const dst: Endpoint = .{ .addr = packet.v4(.{ 127, 0, 0, 1 }), .port = site.socket.address.getPort() };
+
+    const Serve = struct {
+        fn run(tun: *Tunnel, fd: c.fd_t, src: Endpoint, to: Endpoint) void {
+            const s: net.Stream = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
+            tun.serveStream(s, src, to);
+            _ = c.close(fd);
+        }
+    };
+    // the television is let through
+    {
+        const pair = sys.socketPair(io) orelse return error.SkipZigTest;
+        defer _ = c.close(pair[1]);
+        const th = try std.Thread.spawn(.{ .stack_size = sys.stackSize(proxy.dial_stack_size) }, Serve.run, .{ t, pair[0], Endpoint{ .addr = packet.v4(.{ 192, 168, 1, 7 }), .port = 40000 }, dst });
+        defer th.join();
+        try std.testing.expectEqual(@as(isize, 4), c.write(pair[1], "ping", 4));
+        var got: [16]u8 = undefined;
+        var n: usize = 0;
+        while (n < 7) {
+            const k = c.read(pair[1], got[n..].ptr, got.len - n);
+            if (k <= 0) break;
+            n += @intCast(k);
+        }
+        try std.testing.expectEqualStrings("re:ping", got[0..n]);
+        _ = c.shutdown(pair[1], 2);
+    }
+    // the guest's phone is not: its connection ends with nothing carried
+    {
+        const pair = sys.socketPair(io) orelse return error.SkipZigTest;
+        defer _ = c.close(pair[1]);
+        const th = try std.Thread.spawn(.{ .stack_size = sys.stackSize(proxy.dial_stack_size) }, Serve.run, .{ t, pair[0], Endpoint{ .addr = packet.v4(.{ 192, 168, 1, 8 }), .port = 40001 }, dst });
+        th.join();
+        var got: [16]u8 = undefined;
+        try std.testing.expect(c.read(pair[1], &got, got.len) <= 0);
+    }
+    // each device has its own counters
+    const Seen = struct {
+        tv: u64 = 0,
+        fn visit(s: *@This(), id: []const u8, m: *const proxy.Meter) void {
+            if (std.mem.eql(u8, id, "aa:aa:aa:aa:aa:07")) s.tv = m.down.load(.monotonic);
+        }
+    };
+    var seen: Seen = .{};
+    t.eachApp(&seen, Seen.visit);
+    try std.testing.expectEqual(@as(u64, 7), seen.tv);
 }
