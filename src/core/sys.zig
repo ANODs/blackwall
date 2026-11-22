@@ -139,6 +139,65 @@ pub fn stackSize(want: usize) usize {
     return want + e;
 }
 
+/// The stack every thread keeps for the handler that prints a crash's
+/// trace (`std.Options.signal_stack_size`). std reserves 256 KiB in every
+/// thread's TLS; a service with two threads per connection then needs
+/// half a megabyte of address space per connection for it alone, which a
+/// 32-bit router runs out of. Nothing of it is touched until a crash.
+pub const signal_stack_size = 32 * 1024;
+
+/// Give the system back the pages of this thread's stack below the
+/// caller's frame. A TLS handshake with its post-quantum key goes about
+/// 175 KiB deep, and a flow's thread then carries data for minutes or
+/// hours a few tens of KiB deep: without this, every connection through
+/// the VPN keeps those pages (about 190 KiB a connection instead of 75 on
+/// a router, measured with REALITY and Vision). The next deep call gets
+/// fresh zeroed pages. Linux and Android only (glibc, musl and bionic all
+/// tell a thread's stack); elsewhere it does nothing.
+pub noinline fn releaseStack() void {
+    if (comptime !(builtin.os.tag == .linux and builtin.link_libc)) return;
+    const low, _ = stackBounds() orelse return;
+    const page = std.heap.pageSize();
+    // what this call and the madvise below still use, with room to spare
+    const keep = 16 * 1024;
+    const here = spHere();
+    if (here < low + keep + page) return;
+    const start = std.mem.alignForward(usize, low, page);
+    const end = std.mem.alignBackward(usize, here - keep, page);
+    if (end <= start) return;
+    _ = c.madvise(@ptrFromInt(start), end - start, c.MADV.DONTNEED);
+}
+
+extern "c" fn pthread_getattr_np(thread: c.pthread_t, attr: *anyopaque) c_int;
+extern "c" fn pthread_attr_getstack(attr: *const anyopaque, addr: *?*anyopaque, size: *usize) c_int;
+extern "c" fn pthread_attr_destroy(attr: *anyopaque) c_int;
+
+/// The lowest address of this thread's stack and its size, as its libc
+/// keeps them (the guard page below is not part of it).
+fn stackBounds() ?struct { usize, usize } {
+    // larger than pthread_attr_t of any libc here (64 bytes at most)
+    var attr: [128]u8 align(16) = undefined;
+    if (pthread_getattr_np(c.pthread_self(), &attr) != 0) return null;
+    defer _ = pthread_attr_destroy(&attr);
+    var addr: ?*anyopaque = null;
+    var size: usize = 0;
+    if (pthread_attr_getstack(&attr, &addr, &size) != 0) return null;
+    const low = @intFromPtr(addr orelse return null);
+    // the caller's frame must be inside, or the numbers are not to be trusted
+    const here = spHere();
+    if (here <= low or here >= low + size) return null;
+    return .{ low, size };
+}
+
+/// An address in the caller's stack frame, near its bottom (a local of a
+/// function that is never inlined; @frameAddress may say 0 in a release
+/// build without frame pointers).
+noinline fn spHere() usize {
+    var marker: u8 = 0;
+    std.mem.doNotOptimizeAway(&marker);
+    return @intFromPtr(&marker);
+}
+
 /// A 64-bit value shared between threads: byte counters, times in
 /// milliseconds. On 64-bit targets it is `std.atomic.Value`. 32-bit ones
 /// (the arm and mips of home routers) have no 64-bit atomic operations in
@@ -589,6 +648,43 @@ test "udp request and reply over loopback" {
 
 test {
     _ = afd;
+}
+
+test "releaseStack gives back the pages a deep call touched, and the thread goes on" {
+    if (comptime !(builtin.os.tag == .linux and builtin.link_libc)) return error.SkipZigTest;
+    const T = struct {
+        noinline fn deep(fill: u8) u8 {
+            var big: [512 * 1024]u8 = undefined;
+            @memset(&big, fill);
+            std.mem.doNotOptimizeAway(&big);
+            return big[big.len / 2];
+        }
+        fn resident() usize {
+            var buf: [128]u8 = undefined;
+            const fd = c.open("/proc/self/statm", .{ .ACCMODE = .RDONLY });
+            if (fd < 0) return 0;
+            defer _ = c.close(fd);
+            const n = c.read(fd, &buf, buf.len);
+            if (n <= 0) return 0;
+            var it = std.mem.tokenizeScalar(u8, buf[0..@intCast(n)], ' ');
+            _ = it.next();
+            const pages = std.fmt.parseInt(usize, it.next() orelse return 0, 10) catch return 0;
+            return pages * std.heap.pageSize();
+        }
+        fn run(out: *[3]usize) void {
+            _ = deep(1);
+            out[0] = resident();
+            releaseStack();
+            out[1] = resident();
+            // the same depth again works: fresh pages
+            out[2] = deep(2);
+        }
+    };
+    var out: [3]usize = undefined;
+    const th = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, T.run, .{&out});
+    th.join();
+    try std.testing.expect(out[0] > out[1] and out[0] - out[1] >= 400 * 1024);
+    try std.testing.expectEqual(@as(usize, 2), out[2]);
 }
 
 test "64-bit values behind locks: every addition from every thread counts, compare and swap" {

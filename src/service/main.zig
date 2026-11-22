@@ -49,7 +49,10 @@ const packet = core.ipstack.packet;
 
 const log = std.log.scoped(.service);
 
-pub const std_options: std.Options = .{ .logFn = logFn };
+pub const std_options: std.Options = .{
+    .logFn = logFn,
+    .signal_stack_size = core.sys.signal_stack_size,
+};
 
 /// service.events in the configuration folder: what the log says, with
 /// the time, kept across restarts (the window starts each run's

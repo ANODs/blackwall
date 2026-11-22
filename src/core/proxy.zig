@@ -884,6 +884,8 @@ pub const Flow = struct {
                 noteDialFailure(f.io, v.host, err, if (u.layer_status != 0) u.layer_status else null, u.ur.os_status);
                 return err;
             };
+            // the handshake's deep frames are done with for this flow's life
+            sys.releaseStack();
             return;
         }
     }

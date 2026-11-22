@@ -18,6 +18,8 @@
 const std = @import("std");
 const core = @import("core");
 
+pub const std_options: std.Options = .{ .signal_stack_size = core.sys.signal_stack_size };
+
 pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.toSlice(init.arena.allocator());
     var bind: core.sys.Bind = .none;
