@@ -45,7 +45,20 @@ var hw_state: std.atomic.Value(u8) = .init(0);
 pub fn hardware() bool {
     if (comptime !compiled) return false;
     if (force_software) return false;
-    if (comptime builtin.cpu.has(.aarch64, .aes)) return true;
+    return present();
+}
+
+/// Whether this processor has AES and carry-less multiplication
+/// instructions at all, whether or not this build uses them: what
+/// BoringSSL's EVP_has_aes_hardware asks, and Chrome orders its cipher
+/// suites by (tls13.zig does the same). Asked once, then remembered.
+pub fn present() bool {
+    switch (builtin.cpu.arch) {
+        .aarch64 => if (comptime builtin.cpu.has(.aarch64, .aes)) return true,
+        .x86_64 => if (comptime builtin.cpu.has(.x86, .aes) and builtin.cpu.has(.x86, .pclmul)) return true,
+        // 32-bit arm and mips: the processors of home routers, none with AES
+        else => return false,
+    }
     switch (hw_state.load(.monotonic)) {
         1 => return false,
         2 => return true,
@@ -59,15 +72,35 @@ pub fn hardware() bool {
 extern "c" fn getauxval(kind: c_ulong) c_ulong;
 
 fn detect() bool {
-    return switch (builtin.os.tag) {
-        // HWCAP_AES and HWCAP_PMULL; libc's auxv, as std's start code does not
-        // run in a library that Java loads
-        .linux => blk: {
-            const caps = getauxval(16); // AT_HWCAP
-            break :blk caps & (1 << 3) != 0 and caps & (1 << 4) != 0;
+    return switch (builtin.cpu.arch) {
+        .x86_64 => x86: {
+            if (builtin.zig_backend == .stage2_c) break :x86 false;
+            // CPUID leaf 1: ECX bit 25 AES-NI, bit 1 PCLMULQDQ
+            var eax: u32 = undefined;
+            var ebx: u32 = undefined;
+            var ecx: u32 = undefined;
+            var edx: u32 = undefined;
+            asm volatile ("cpuid"
+                : [_] "={eax}" (eax),
+                  [_] "={ebx}" (ebx),
+                  [_] "={ecx}" (ecx),
+                  [_] "={edx}" (edx),
+                : [_] "{eax}" (@as(u32, 1)),
+                  [_] "{ecx}" (@as(u32, 0)),
+            );
+            break :x86 ecx & (1 << 25) != 0 and ecx & (1 << 1) != 0;
         },
-        // every 64-bit Apple chip
-        .macos, .ios => true,
+        .aarch64 => switch (builtin.os.tag) {
+            // HWCAP_AES and HWCAP_PMULL; libc's auxv, as std's start code does not
+            // run in a library that Java loads
+            .linux => blk: {
+                const caps = getauxval(16); // AT_HWCAP
+                break :blk caps & (1 << 3) != 0 and caps & (1 << 4) != 0;
+            },
+            // every 64-bit Apple chip
+            .macos, .ios => true,
+            else => false,
+        },
         else => false,
     };
 }

@@ -1022,7 +1022,18 @@ fn isIpLiteral(name: []const u8) bool {
 const HelloShape = struct {
     alpn: Alpn = .h2_http11,
     cert_compression: enum(u8) { zlib = 1, brotli = 2 } = .brotli,
+    /// null: as the processor has them (`aes_gcm.present`)
+    aes_hardware: ?bool = null,
 };
+
+/// Chrome's cipher suites, in the order BoringSSL gives them on a processor
+/// with AES instructions: AES-GCM first.
+const suites_aes = [_]u16{ 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035 };
+/// The same on a processor without them (an older phone, the arm and mips of
+/// a home router): ChaCha20-Poly1305 first, in TLS 1.3 and in TLS 1.2. A Go
+/// server (Xray, REALITY) then picks ChaCha20, which such a processor runs
+/// several times faster than AES in software.
+const suites_no_aes = [_]u16{ 0x1303, 0x1301, 0x1302, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035 };
 
 /// A ClientHello shaped like current Chrome: GREASE, post-quantum key
 /// share, permuted extensions, GREASE ECH. The session id is left zeroed.
@@ -1055,8 +1066,8 @@ fn buildClientHello(
 
     const cs = b.open(2);
     b.int16(g_cipher);
-    for ([_]u16{ 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035 }) |c|
-        b.int16(c);
+    const suites: []const u16 = if (shape.aes_hardware orelse aes_gcm.present()) &suites_aes else &suites_no_aes;
+    for (suites) |c| b.int16(c);
     b.close(cs, 2);
     b.bytes(&.{ 1, 0 }); // compression: null
 
@@ -1257,6 +1268,33 @@ test "ClientHello structure" {
     }
     try std.testing.expect(seen_sni);
     try std.testing.expectEqual(3, shares);
+}
+
+test "ClientHello: AES-GCM first with AES instructions, ChaCha20 first without, as Chrome" {
+    const io = std.testing.io;
+    var random: [32]u8 = @splat(1);
+    const x: [32]u8 = @splat(2);
+    const kem: [MLKem768.PublicKey.encoded_length]u8 = @splat(3);
+    var buf: [2560]u8 = undefined;
+    for ([_]bool{ true, false }) |aes| {
+        const hello = buildClientHello(&buf, io, &random, &x, &kem, "example.com", .{ .aes_hardware = aes });
+        var c: Cursor = .{ .b = hello[4..] };
+        _ = try c.take(2 + 32);
+        _ = try c.vec(u8);
+        var cs: Cursor = .{ .b = try c.vec(u16) };
+        _ = try cs.int(u16); // GREASE
+        const want: []const u16 = if (aes) &suites_aes else &suites_no_aes;
+        for (want) |s| try std.testing.expectEqual(s, try cs.int(u16));
+        try std.testing.expectEqual(cs.b.len, cs.i);
+    }
+    // the same suites either way, only the order differs
+    var a = suites_aes;
+    var n = suites_no_aes;
+    std.mem.sortUnstable(u16, &a, {}, std.sort.asc(u16));
+    std.mem.sortUnstable(u16, &n, {}, std.sort.asc(u16));
+    try std.testing.expectEqualSlices(u16, &a, &n);
+    // every 64-bit Apple chip has the instructions
+    if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) try std.testing.expect(aes_gcm.present());
 }
 
 test "every handshake path compiles" {
