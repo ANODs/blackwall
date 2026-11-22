@@ -31,6 +31,8 @@ const routes = @import("routes.zig");
 const fdpass = @import("fdpass");
 const linux = @import("linux.zig");
 const linux_proc = @import("linux_proc.zig");
+const router = @import("router.zig");
+const router_nft = @import("router_nft.zig");
 const win = @import("windows.zig");
 const win_owner = @import("win_owner.zig");
 const wfp = @import("wfp.zig");
@@ -127,6 +129,10 @@ const Args = struct {
     dns: std.ArrayList(packet.Endpoint) = .empty,
     mtu: u16 = 1500,
     socks: ?u16 = null,
+    /// interfaces of the local network to be the gateway of ("br-lan")
+    router: ?[]const u8 = null,
+    tproxy_port: u16 = 7893,
+    dns_port: u16 = 5353,
 
     const Tun = union(enum) { helper, auto, wintun, linux: []const u8, fd: i32 };
 };
@@ -141,6 +147,8 @@ const Service = struct {
     device_thread: ?std.Thread = null,
     socks: ?*proxy.Proxy = null,
     built: ?routes.Built = null,
+    /// the home network's gateway (`--router`)
+    gateway: ?*router.Router = null,
     settings: core.model.Settings = .{},
     /// VPN server addresses, for the strict kill switch
     server_ips: std.ArrayList([]const u8) = .empty,
@@ -193,9 +201,13 @@ const Service = struct {
         s.server_ips.clearRetainingCapacity();
         // only the strict kill switch needs them (its pf table), and only
         // for the servers the routes use: a long list would hold up reloads
-        if (s.args.tun != null and s.settings.kill_switch == .strict) {
+        // a gateway lets every server through as it is: a device may run a
+        // VPN client of its own with any of them
+        const gw = s.args.router != null;
+        if ((s.args.tun != null and s.settings.kill_switch == .strict) or gw) {
             for (b.cfg.outbounds, 0..) |ob, i| {
-                if (!routes.uses(b.cfg, @intCast(i))) continue;
+                if (gw and s.server_ips.items.len == 64) break;
+                if (!gw and !routes.uses(b.cfg, @intCast(i))) continue;
                 const host = ob.host() orelse continue;
                 if (s.serverAddress(host)) |ip| s.server_ips.append(s.gpa, ip) catch s.gpa.free(ip);
             }
@@ -206,6 +218,7 @@ const Service = struct {
         if (s.t) |t| try t.setConfig(b.cfg);
         if (s.built) |*old| old.deinit();
         s.built = b;
+        if (s.gateway != null) s.applyGateway() catch |err| log.err("the network's rules not updated: {t}", .{err});
         if (s.settings.standby)
             log.info("config: standby, {d} rules held", .{b.cfg.rules.len})
         else
@@ -310,6 +323,7 @@ const Service = struct {
             s.t = t;
             log.info("tun up (fd {d}, mtu {d})", .{ fd, s.args.mtu });
         }
+        if (s.args.router != null) try s.startGateway();
         if (s.args.socks) |port| {
             const p = try s.gpa.create(proxy.Proxy);
             errdefer s.gpa.destroy(p);
@@ -381,9 +395,26 @@ const Service = struct {
         }
         if (s.t) |t| {
             t.stop();
+            if (s.gateway) |g| {
+                // the flows end with the tunnel stopping; their threads are
+                // gone when this returns
+                g.stop();
+                // a clean stop lets the network go; "suspend" (and a crash,
+                // which never gets here) leaves the rules, which hold what
+                // was ours
+                if (!s.keep_capture) {
+                    router.applyRules(s.io, router_nft.remove_script) catch {};
+                    router.routing(s.io, false);
+                }
+            }
             if (s.device_thread) |th| th.join();
             t.destroy();
-            if (comptime on_windows) {
+            if (s.gateway) |g| {
+                g.destroy();
+                s.gateway = null;
+                s.t = null;
+                s.device_thread = null;
+            } else if (comptime on_windows) {
                 if (s.lease) |*l| {
                     l.device.deinit();
                     win.down(l);
@@ -418,6 +449,81 @@ const Service = struct {
         s.built = null;
         for (s.server_ips.items) |ip| s.gpa.free(ip);
         s.server_ips.deinit(s.gpa);
+    }
+
+    /// The home network's gateway: flows of its devices come as sockets
+    /// (router.zig), the kernel's rules decide which (router_nft.zig).
+    fn startGateway(s: *Service) !void {
+        if (builtin.os.tag != .linux) return error.Unsupported;
+        const g = try router.Router.create(s.gpa, s.io, .{ .tproxy_port = s.args.tproxy_port, .dns_port = s.args.dns_port });
+        errdefer g.destroy();
+        const dns_servers: []const packet.Endpoint = if (s.args.dns.items.len > 0) s.args.dns.items else &default_dns;
+        const t = try tunnel.Tunnel.create(s.gpa, s.io, .{ .upstream_dns = dns_servers, .lookup = g.lookup(), .udp_sink = g.sink() });
+        errdefer t.destroy();
+        try t.setConfig(s.built.?.cfg);
+        g.start(t) catch |err| {
+            s.writeError(err);
+            return err;
+        };
+        errdefer g.stop();
+        s.t = t;
+        s.gateway = g;
+        errdefer {
+            s.t = null;
+            s.gateway = null;
+        }
+        router.routing(s.io, true);
+        try s.applyGateway();
+        s.device_thread = try std.Thread.spawn(.{ .stack_size = core.sys.stackSize(256 * 1024) }, tunnel.Tunnel.runTimers, .{t});
+        log.info("gateway for {s}: flows on port {d}, names on port {d}", .{ s.args.router.?, s.args.tproxy_port, s.args.dns_port });
+    }
+
+    /// The kernel's rules for the configuration in use.
+    fn applyGateway(s: *Service) !void {
+        const cfg = s.built.?.cfg;
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var lan: std.ArrayList([]const u8) = .empty;
+        var names = std.mem.tokenizeScalar(u8, s.args.router.?, ',');
+        while (names.next()) |n| {
+            if (!router_nft.validName(n)) return error.BadInterface;
+            try lan.append(a, n);
+        }
+        if (lan.items.len == 0) return error.BadInterface;
+        var direct: std.ArrayList(router_nft.Mac) = .empty;
+        var blocked: std.ArrayList(router_nft.Mac) = .empty;
+        var held: std.ArrayList(router_nft.Mac) = .empty;
+        for (cfg.rules) |r| {
+            const mac = router_nft.parseMac(r.app) orelse continue;
+            try (switch (r.choice) {
+                .direct => &direct,
+                .block => &blocked,
+                else => &held,
+            }).append(a, mac);
+        }
+        var servers: std.ArrayList([4]u8) = .empty;
+        for (s.server_ips.items) |ip| {
+            const parsed = std.Io.net.Ip4Address.parse(ip, 0) catch continue;
+            try servers.append(a, parsed.bytes);
+        }
+        const script = try router_nft.rules(a, .{
+            .lan = lan.items,
+            .tproxy_port = s.args.tproxy_port,
+            .dns_port = s.args.dns_port,
+            .servers4 = servers.items,
+            .direct = direct.items,
+            .blocked = blocked.items,
+            .held = held.items,
+            .default_direct = cfg.default == .direct,
+            .ipv6 = switch (s.settings.ipv6) {
+                .tunnel => .tunnel,
+                .block => .block,
+                .system => .system,
+            },
+        });
+        try router.applyRules(s.io, script);
+        log.info("network rules: {d} direct, {d} blocked, {d} held, {d} servers, default {s}", .{ direct.items.len, blocked.items.len, held.items.len, servers.items.len, @tagName(cfg.default) });
     }
 
     fn addDns(s: *Service, ip: [4]u8) void {
@@ -1015,9 +1121,24 @@ fn serve(init: std.process.Init, argv: []const []const u8) !void {
         } else if (std.mem.eql(u8, arg, "--socks")) {
             args.socks = try std.fmt.parseInt(u16, val, 10);
             i += 1;
+        } else if (std.mem.eql(u8, arg, "--router")) {
+            args.router = val;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--tproxy")) {
+            args.tproxy_port = try std.fmt.parseInt(u16, val, 10);
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--dns-port")) {
+            args.dns_port = try std.fmt.parseInt(u16, val, 10);
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--release-router")) {
+            // let the network go after a service that is gone
+            router.applyRules(init.io, router_nft.remove_script) catch {};
+            router.routing(init.io, false);
+            return;
         } else return usage();
     }
-    if (args.tun == null and args.socks == null) return usage();
+    if (args.tun == null and args.socks == null and args.router == null) return usage();
+    if (args.tun != null and args.router != null) return usage();
 
     raiseFileLimit();
     var s: Service = .{
@@ -1086,6 +1207,7 @@ test {
     _ = linux;
     _ = linux_proc;
     _ = @import("nft.zig");
+    _ = router;
     _ = win;
     _ = win_owner;
     _ = wfp;

@@ -583,20 +583,24 @@ pub const Tunnel = struct {
         onUdp(t, src, dst, payload);
     }
 
-    /// Answer a DNS query asked of us on a socket (a router is its
-    /// network's resolver): a fake address, or what the real resolver
-    /// says. Blocks while that one is asked. Null: no answer.
-    pub fn dnsAnswer(t: *Tunnel, query: []const u8, out: []u8) ?usize {
-        const verdict: dns.Verdict = blk: {
-            t.cfg_mutex.lockUncancelable(t.io);
-            defer t.cfg_mutex.unlock(t.io);
-            if (!t.cfg.fake_dns) break :blk .forward;
-            break :blk dns.answerLocally(&t.fake, query, out, t.cfg.dns_exclusions);
-        };
-        return switch (verdict) {
-            .answered => |n| if (n > 0) n else null,
-            .forward => t.resolver.forward(query, out) catch null,
-        };
+    /// What to do with a DNS query asked of us on a socket by the device
+    /// at `src` (a router is its network's resolver): the answer in `out`
+    /// (a fake address), or `.forward`: ask the real resolver
+    /// (`resolver.forward`), which may take a while.
+    ///
+    /// A name whose flows would go direct for this device keeps its real
+    /// address, so they never come to us at all and stay in the kernel's
+    /// fast path.
+    pub fn dnsVerdict(t: *Tunnel, query: []const u8, out: []u8, src: Endpoint) dns.Verdict {
+        if (dns.parseQuery(query)) |q| {
+            var app_buf: [2048]u8 = undefined;
+            const app = t.findApp(true, src, src, &app_buf);
+            if (t.decide(app, q.name()).snap.outbound == .direct) return .forward;
+        }
+        t.cfg_mutex.lockUncancelable(t.io);
+        defer t.cfg_mutex.unlock(t.io);
+        if (!t.cfg.fake_dns) return .forward;
+        return dns.answerLocally(&t.fake, query, out, t.cfg.dns_exclusions);
     }
 
     // ------------------------------------------------------------ UDP
@@ -1140,6 +1144,21 @@ pub const Tunnel = struct {
                 t.stack.input(pkt);
             }
             if (batch > 0) t.stack.flush();
+        }
+    }
+
+    /// The tunnel's timers where no device loop runs them (flows come as
+    /// sockets): idle UDP flows end, the reserve looks after its server.
+    /// Returns once `stop` was called.
+    pub fn runTimers(t: *Tunnel) void {
+        var last_sweep = t.nowMs();
+        while (!t.stopping.load(.acquire)) {
+            t.io.sleep(.fromMilliseconds(500), .awake) catch return;
+            if (t.nowMs() - last_sweep > 10_000) {
+                last_sweep = t.nowMs();
+                t.sweepUdp();
+                t.group.tick();
+            }
         }
     }
 
