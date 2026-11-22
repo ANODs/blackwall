@@ -601,7 +601,7 @@ pub const Tunnel = struct {
         key: UdpKey,
         sock: ?sys.Udp,
         stats: ?*AppStats,
-        last_ms: std.atomic.Value(i64) = .init(0),
+        last_ms: sys.Atomic64(i64) = .init(0),
         closed: std.atomic.Value(bool) = .init(false),
     };
 
@@ -806,7 +806,7 @@ pub const Tunnel = struct {
         /// threads still using this session (the uplink, then the downlink),
         /// and a server switch ending it
         refs: std.atomic.Value(u8) = .init(1),
-        last_ms: std.atomic.Value(i64) = .init(0),
+        last_ms: sys.Atomic64(i64) = .init(0),
         idle_ms: i64 = udp_idle_ms,
 
         mutex: Io.Mutex = .init,
@@ -1083,7 +1083,7 @@ const PosixDevice = struct {
     af_header: bool,
     /// self-pipe to wake the reader
     wake: [2]c.fd_t,
-    dropped: std.atomic.Value(u64) = .init(0),
+    dropped: sys.Atomic64(u64) = .init(0),
 
     pub fn init(fd: c.fd_t, af_header: bool) !PosixDevice {
         var p: [2]c.fd_t = undefined;

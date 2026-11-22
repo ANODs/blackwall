@@ -89,8 +89,8 @@ pub const Fault = enum(u8) { none, unreachable_server, handshake, reality_reject
 
 /// Byte and connection counters. A flow may feed several (global, per app).
 pub const Meter = struct {
-    down: std.atomic.Value(u64) = .init(0),
-    up: std.atomic.Value(u64) = .init(0),
+    down: sys.Atomic64(u64) = .init(0),
+    up: sys.Atomic64(u64) = .init(0),
     active: std.atomic.Value(u32) = .init(0),
     failed: std.atomic.Value(u32) = .init(0),
     /// connections whose bulk traffic left the outer TLS layer (Vision)
@@ -99,7 +99,7 @@ pub const Meter = struct {
     fault: std.atomic.Value(Fault) = .init(.none),
 };
 
-var dial_log_ms: std.atomic.Value(i64) = .init(0);
+var dial_log_ms: sys.Atomic64(i64) = .init(0);
 var dial_log_skipped: std.atomic.Value(u32) = .init(0);
 
 /// Why a server could not be reached, in the log: at most one line every
@@ -1538,7 +1538,7 @@ const TestPeer = struct {
 
 /// A relay counts a chunk after passing it on, so the client can have the
 /// bytes a moment before the counter does.
-fn expectCount(want: u64, counter: *const std.atomic.Value(u64)) !void {
+fn expectCount(want: u64, counter: *const sys.Atomic64(u64)) !void {
     for (0..300) |_| {
         if (counter.load(.monotonic) == want) return;
         std.testing.io.sleep(.fromMilliseconds(10), .awake) catch {};

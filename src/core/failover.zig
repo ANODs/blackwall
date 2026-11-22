@@ -99,9 +99,9 @@ pub const Group = struct {
     busy: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     /// no recovery before this time (awake clock, ms)
-    next_ms: std.atomic.Value(i64) = .init(0),
+    next_ms: sys.Atomic64(i64) = .init(0),
     /// when to look at the main server again; 0 while it is in use
-    back_ms: std.atomic.Value(i64) = .init(0),
+    back_ms: sys.Atomic64(i64) = .init(0),
     /// recoveries in a row that found no working server
     rounds: u8 = 0,
 
@@ -111,7 +111,7 @@ pub const Group = struct {
     /// not wait for a pass)
     measuring: std.atomic.Value(bool) = .init(false),
     /// when the next pass is due (awake clock, ms); 0: no reserve to measure
-    measure_ms: std.atomic.Value(i64) = .init(0),
+    measure_ms: sys.Atomic64(i64) = .init(0),
     /// data went through the server in use since the last pass
     used: std.atomic.Value(bool) = .init(false),
 
@@ -121,7 +121,7 @@ pub const Group = struct {
     /// Ask where the member in use exits once it is in use.
     check_exit: bool = false,
     /// when to ask again after a request that got no country; 0: not due
-    exit_ms: std.atomic.Value(i64) = .init(0),
+    exit_ms: sys.Atomic64(i64) = .init(0),
     exit_tries: std.atomic.Value(u8) = .init(0),
     /// the check just made found that the server in use carries nothing:
     /// the recovery it starts does not ask that server once more

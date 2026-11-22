@@ -58,3 +58,39 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           zig build android
+
+  # The service for the processors of home routers (docs/router.md): built
+  # static against musl for each, and the core's tests run on each under
+  # qemu-user. Big-endian mips is only built: qemu-user gets poll and
+  # SO_ERROR wrong there, so four socket tests fail for the emulator's sake
+  # (docs/router.md, section 8).
+  router:
+    name: Router targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - run: sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+      - name: Service for every router processor
+        run: |
+          for t in aarch64-linux-musl:cortex_a53 arm-linux-musleabihf:cortex_a7 \
+                   mipsel-linux-musleabi:mips32r2+soft_float mips-linux-musleabi:mips32r2+soft_float \
+                   x86_64-linux-musl:baseline; do
+            zig build service -Dtarget=${t%%:*} -Dcpu=${t##*:} -Doptimize=ReleaseSafe --prefix out/${t%%:*} || exit 1
+          done
+          ls -l out/*/bin
+      - name: Core tests under qemu-user
+        # bash as named here runs with pipefail: a failed test fails the step
+        shell: bash
+        run: |
+          for t in aarch64-linux-musl:cortex_a53:aarch64 arm-linux-musleabihf:cortex_a7:arm \
+                   mipsel-linux-musleabi:mips32r2+soft_float:mipsel; do
+            IFS=: read -r target cpu qemu <<< "$t"
+            zig test src/core/core.zig -target $target -mcpu $cpu -lc -O ReleaseSafe --test-no-exec -femit-bin=core-test-$target || exit 1
+            echo "== $target"
+            qemu-$qemu ./core-test-$target 2>&1 | grep -v '\.\.\.OK$' || exit 1
+          done
+        timeout-minutes: 25

@@ -139,6 +139,105 @@ pub fn stackSize(want: usize) usize {
     return want + e;
 }
 
+/// A 64-bit value shared between threads: byte counters, times in
+/// milliseconds. On 64-bit targets it is `std.atomic.Value`. 32-bit ones
+/// (the arm and mips of home routers) have no 64-bit atomic operations in
+/// Zig, so there it is `Locked64`: the same layout and methods.
+pub fn Atomic64(comptime T: type) type {
+    comptime std.debug.assert(@bitSizeOf(T) == 64);
+    return if (@bitSizeOf(usize) >= 64) std.atomic.Value(T) else Locked64(T);
+}
+
+/// A 64-bit value guarded by one of a few spin locks chosen by its
+/// address (as libatomic does it), so the value itself stays one field and
+/// costs no more memory than `std.atomic.Value`. Each operation holds the
+/// lock for a few instructions; a thread that finds it taken for long yields.
+pub fn Locked64(comptime T: type) type {
+    return extern struct {
+        raw: T,
+
+        const Self = @This();
+        const Order = std.builtin.AtomicOrder;
+
+        pub fn init(value: T) Self {
+            return .{ .raw = value };
+        }
+
+        pub fn load(a: *const Self, comptime _: Order) T {
+            const l = lock64(a);
+            defer unlock64(l);
+            return a.raw;
+        }
+
+        pub fn store(a: *Self, value: T, comptime _: Order) void {
+            const l = lock64(a);
+            defer unlock64(l);
+            a.raw = value;
+        }
+
+        pub fn swap(a: *Self, value: T, comptime _: Order) T {
+            const l = lock64(a);
+            defer unlock64(l);
+            const old = a.raw;
+            a.raw = value;
+            return old;
+        }
+
+        pub fn cmpxchgStrong(a: *Self, expected: T, new: T, comptime _: Order, comptime _: Order) ?T {
+            const l = lock64(a);
+            defer unlock64(l);
+            if (a.raw != expected) return a.raw;
+            a.raw = new;
+            return null;
+        }
+
+        pub fn cmpxchgWeak(a: *Self, expected: T, new: T, comptime s: Order, comptime f: Order) ?T {
+            return a.cmpxchgStrong(expected, new, s, f);
+        }
+
+        pub fn fetchAdd(a: *Self, operand: T, comptime _: Order) T {
+            const l = lock64(a);
+            defer unlock64(l);
+            const old = a.raw;
+            a.raw = old +% operand;
+            return old;
+        }
+
+        pub fn fetchSub(a: *Self, operand: T, comptime _: Order) T {
+            const l = lock64(a);
+            defer unlock64(l);
+            const old = a.raw;
+            a.raw = old -% operand;
+            return old;
+        }
+
+        pub fn fetchMax(a: *Self, operand: T, comptime _: Order) T {
+            const l = lock64(a);
+            defer unlock64(l);
+            const old = a.raw;
+            a.raw = @max(old, operand);
+            return old;
+        }
+    };
+}
+
+var locks64: [32]std.atomic.Value(u32) = @splat(.init(0));
+
+fn lock64(p: *const anyopaque) *std.atomic.Value(u32) {
+    const l = &locks64[(@intFromPtr(p) >> 3) % locks64.len];
+    var spins: u32 = 0;
+    while (l.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        spins += 1;
+        // the holder may have been preempted (one core): let it run
+        if (spins < 100) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
+    }
+    return l;
+}
+
+fn unlock64(l: *std.atomic.Value(u32)) void {
+    l.store(0, .release);
+}
+
 /// Wait until `fd` is readable (or writable); false on timeout.
 pub fn waitFd(fd: c.fd_t, for_write: bool, ms: i32) bool {
     if (comptime windows) return afd.wait(fd, for_write, ms);
@@ -490,6 +589,31 @@ test "udp request and reply over loopback" {
 
 test {
     _ = afd;
+}
+
+test "64-bit values behind locks: every addition from every thread counts, compare and swap" {
+    const C = Locked64(u64);
+    // a few counters next to each other, so some share a lock and some do not
+    var counters: [5]C = @splat(.init(0));
+    const Adder = struct {
+        fn run(cs: *[5]C) void {
+            for (0..20_000) |i| _ = cs[i % cs.len].fetchAdd(1 << 33, .monotonic);
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Adder.run, .{&counters});
+    for (threads) |t| t.join();
+    var sum: u64 = 0;
+    for (&counters) |*k| sum += k.load(.monotonic) >> 33;
+    try std.testing.expectEqual(@as(u64, 4 * 20_000), sum);
+
+    var t: Locked64(i64) = .init(-5);
+    try std.testing.expectEqual(@as(?i64, -5), t.cmpxchgStrong(7, 9, .acq_rel, .monotonic));
+    try std.testing.expectEqual(@as(?i64, null), t.cmpxchgStrong(-5, 9, .acq_rel, .monotonic));
+    try std.testing.expectEqual(@as(i64, 9), t.swap(std.math.minInt(i64), .monotonic));
+    try std.testing.expectEqual(std.math.minInt(i64), t.fetchMax(-1, .monotonic));
+    try std.testing.expectEqual(@as(i64, -1), t.load(.monotonic));
+    try std.testing.expectEqual(@sizeOf(u64), @sizeOf(Locked64(u64)));
 }
 
 test "socketPair: what one end writes, the other reads, and its end is seen" {
