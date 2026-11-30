@@ -118,17 +118,6 @@ fn subTitleRow(sub: model.Subscription) bool {
         w.icon(@src(), .block, 12, th.bad, .{});
     }
     _ = dvui.spacer(@src(), .{ .expand = .horizontal });
-    if (sub.expire_unix) |end| {
-        // how much is left, as the provider counts it: days, hours, or ended
-        const left = end - std.Io.Clock.real.now(app.io).toSeconds();
-        var buf: [32]u8 = undefined;
-        const s = if (left <= 0) tr.sub_ended else if (left >= 2 * 86400)
-            std.fmt.bufPrint(&buf, "{d} {s}", .{ @divTrunc(left, 86400), tr.days_short }) catch ""
-        else
-            std.fmt.bufPrint(&buf, "{d} {s}", .{ @max(1, @divTrunc(left, 3600)), tr.hours_short }) catch "";
-        w.text(@src(), s, th.mono(11), if (left <= 0) th.bad else if (left < 86400) th.warn else th.text3, .{});
-        w.gap(@src(), 10, 0);
-    }
     if (sub.total_bytes) |total| {
         const used = core.fmt.bytes(sub.used_bytes orelse 0);
         const tot = core.fmt.bytes(total);
@@ -147,9 +136,8 @@ fn subTitleRow(sub: model.Subscription) bool {
     return subMenu(sub);
 }
 
-/// The subscription's actions behind "⋯": renewal (a subscription with an
-/// end, at its provider's page), refresh, its link, the provider's support,
-/// remove. True when it is to go.
+/// The subscription's actions behind "⋯": refresh, its link, the provider's
+/// support, remove. True when it is to go.
 fn subMenu(sub: model.Subscription) bool {
     var remove = false;
     var m = dvui.menu(@src(), .horizontal, .{ .gravity_y = 0.5 });
@@ -166,11 +154,6 @@ fn subMenu(sub: model.Subscription) bool {
     const r = active orelse return false;
     var fm = menuPopup(r);
     defer fm.deinit();
-    const renewable = sub.expire_unix != null and sub.support_url.len > 0;
-    if (renewable and menuText(tr.renew, 4)) {
-        _ = dvui.openURL(.{ .url = sub.support_url });
-        m.close();
-    }
     if (sub.url.len > 0 and menuText(tr.refresh, 0)) {
         app.fetch(sub.id);
         m.close();
@@ -180,7 +163,7 @@ fn subMenu(sub: model.Subscription) bool {
         app.notify(false, tr.copied, .{});
         m.close();
     }
-    if (!renewable and sub.support_url.len > 0 and menuText(tr.support, 2)) {
+    if (sub.support_url.len > 0 and menuText(tr.support, 2)) {
         _ = dvui.openURL(.{ .url = sub.support_url });
         m.close();
     }

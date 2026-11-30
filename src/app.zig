@@ -638,7 +638,7 @@ const Meta = struct {
 };
 
 /// The subscription's body; its headers into `meta` (title, refresh
-/// period, announcement, support link, end and traffic). Providers pick the format by the
+/// period, announcement, support link). Providers pick the format by the
 /// User-Agent: Xray JSON (with groups) for the clients they know.
 fn download(url: []const u8, meta: *?Meta) ![]u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -661,16 +661,14 @@ fn download(url: []const u8, meta: *?Meta) ![]u8 {
     var interval: ?[]const u8 = null;
     var announce: ?[]const u8 = null;
     var support: ?[]const u8 = null;
-    var userinfo: ?[]const u8 = null;
     var it = res.head.iterateHeaders();
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "profile-title")) title = h.value;
         if (std.ascii.eqlIgnoreCase(h.name, "profile-update-interval")) interval = h.value;
         if (std.ascii.eqlIgnoreCase(h.name, "announce")) announce = h.value;
         if (std.ascii.eqlIgnoreCase(h.name, "support-url")) support = h.value;
-        if (std.ascii.eqlIgnoreCase(h.name, "subscription-userinfo")) userinfo = h.value;
     }
-    m.value = try core.sublink.metaFromHeaders(m.arena.allocator(), title, interval, announce, support, userinfo);
+    m.value = try core.sublink.metaFromHeaders(m.arena.allocator(), title, interval, announce, support);
 
     const decompress_buf = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(decompress_buf);

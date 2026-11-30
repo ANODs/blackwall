@@ -1,1 +1,0 @@
-Subscriptions show how long they have left, and a Renew item opens the provider.

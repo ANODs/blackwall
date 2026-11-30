@@ -93,7 +93,6 @@ const Cmd = struct {
     interval: ?[]const u8 = null,
     announce: ?[]const u8 = null,
     support: ?[]const u8 = null,
-    userinfo: ?[]const u8 = null,
 };
 
 /// Questions to the shell about who owns a flow, and what it answered.
@@ -286,7 +285,7 @@ pub const Session = struct {
             if (m.id == ru_fetch_id) return s.applyList(m.text);
             var arena: std.heap.ArenaAllocator = .init(s.gpa);
             defer arena.deinit();
-            const headers = core.sublink.metaFromHeaders(arena.allocator(), m.title, m.interval, m.announce, m.support, m.userinfo) catch null;
+            const headers = core.sublink.metaFromHeaders(arena.allocator(), m.title, m.interval, m.announce, m.support) catch null;
             s.applyFetched(m.id, m.text, headers);
         } else if (is(m.cmd, "refresh")) {
             // one subscription, or all of them
@@ -546,8 +545,7 @@ pub const Session = struct {
         // cc: the country to show, seen at its exit (seen) or as the provider
         // says (said)
         const Sv = struct { id: u32, sub: u32, name: []const u8, proto: []const u8, cc: []const u8, seen: bool, said: []const u8, ping: ?u16, pinging: bool, star: bool, ok: bool, group: usize };
-        // expire: until when the provider says it works, 0 for no end
-        const Sub = struct { id: u32, name: []const u8, link: bool, failed: bool, updated: i64, announce: []const u8, support: []const u8, expire: i64 };
+        const Sub = struct { id: u32, name: []const u8, link: bool, failed: bool, updated: i64, announce: []const u8, support: []const u8 };
         const Rule = struct { app: []const u8, route: []const u8, id: u32 };
         const Site = struct { name: []const u8, route: []const u8, id: u32 };
         var servers: std.ArrayList(Sv) = .empty;
@@ -581,7 +579,6 @@ pub const Session = struct {
             .updated = sub.updated_unix,
             .announce = sub.announce,
             .support = sub.support_url,
-            .expire = sub.expire_unix orelse 0,
         }) catch return;
         for (s.state.apps.items) |app| {
             if (app.route == .default) continue;
