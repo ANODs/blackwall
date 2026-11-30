@@ -35,6 +35,7 @@ a1.by
 accesspoint.uz
 acmvid.com
 actualidad-rt.com
+admkamyshin.info
 adygtelecom.com
 ahilesva.info
 alefbank.com
@@ -64,6 +65,7 @@ baltnews.lt
 bank131.com
 baranky.com
 bargipsy.com
+barnaul.org
 bcc.kz
 beeline.kz
 beeline.tv
@@ -142,6 +144,7 @@ dert.site
 dert.tech
 dev-my.com
 dev-my.games
+devmachine.ai
 dodois.com
 dodois.io
 dodopizza.com
@@ -233,6 +236,7 @@ gismeteo.net
 gismeteo.st
 gogettaxi.org
 goicq.org
+goodline.info
 gorzdrav.org
 goup.ai
 gov.by
@@ -368,9 +372,12 @@ kaspersky.ro
 kaspersky.rs
 kaspersky.se
 kaspi.kz
+kaspiysk.org
 kcell.kz
+kchr.info
 keyboardmen.com
 khangar.net
+khural.org
 kinescopecdn.net
 kinorium.com
 knightspeak.com
@@ -400,6 +407,7 @@ medrocket.me
 medsi.com
 medsi.pro
 megabitus.com
+megafon.cloud
 megafon.com
 megamarket.tech
 mel.fm
@@ -426,6 +434,7 @@ mpgw-my.com
 mradx.net
 mts-ws.net
 mts.by
+murom.info
 mvideo.edna.io
 mvk.com
 my-manager-account.com
@@ -444,6 +453,9 @@ netschool.website
 ngenix.net
 noticias-rt.com
 notimundo.press
+novoshakhtinsk.org
+ntagil.org
+o7.com
 odnoklasniki.by
 odnoklasniki.ua
 odnoklassniki.am
@@ -464,6 +476,7 @@ olx.uz
 onliner.by
 opennet.dev
 oskelly.co
+oskol.city
 ostin.com
 otzovik.com
 ozon.app
@@ -496,6 +509,7 @@ paywb.com
 perekrestok.com
 pixonic.com
 pobeda.page
+podryad.tv
 polza.ai
 popmechanic.io
 poudobnee.com
@@ -520,6 +534,7 @@ rbsgate.com
 rbsuat.com
 rbth.com
 reaviz.com
+redcom.net
 reg.cloud
 reg.com
 renins.com
@@ -581,6 +596,7 @@ rttv.com
 ru.ccb.com
 ru.com
 ru.net
+rubtsovsk.org
 rugpt.io
 ruhub.tv
 runewsrt.com
@@ -635,6 +651,7 @@ smartmed.pro
 smena.cafe
 smotreshka.tv
 sn-esp.site
+sobranie.info
 sokolov.io
 sourcecraft.dev
 spasibo.digital
@@ -895,5 +912,6 @@ yndx.net
 youla.io
 yourgood.app
 zapishu.me
+zsttk.net
 zvuk-b2b.com
 zvuk.com
