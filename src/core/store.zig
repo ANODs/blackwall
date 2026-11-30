@@ -40,6 +40,9 @@ const SubDto = struct {
     update_hours: u16 = 0,
     announce: []const u8 = "",
     support_url: []const u8 = "",
+    expire_unix: ?i64 = null,
+    used_bytes: ?u64 = null,
+    total_bytes: ?u64 = null,
 };
 
 const RuleDto = struct {
@@ -83,6 +86,9 @@ pub fn serialize(gpa: std.mem.Allocator, s: *const model.State) ![]u8 {
             .update_hours = sub.update_hours,
             .announce = sub.announce,
             .support_url = sub.support_url,
+            .expire_unix = sub.expire_unix,
+            .used_bytes = sub.used_bytes,
+            .total_bytes = sub.total_bytes,
         });
         for (s.servers.items) |*sv| try servers.append(a, .{
             .id = sv.id,
@@ -143,6 +149,9 @@ pub fn deserialize(gpa: std.mem.Allocator, s: *model.State, bytes: []const u8) !
             .update_hours = d.update_hours,
             .announce = try s.gpa.dupe(u8, d.announce),
             .support_url = try s.gpa.dupe(u8, d.support_url),
+            .expire_unix = d.expire_unix,
+            .used_bytes = d.used_bytes,
+            .total_bytes = d.total_bytes,
         });
         s.next_id = @max(s.next_id, d.id + 1);
     }
@@ -289,7 +298,7 @@ test "round trip keeps groups and what the provider said" {
     var s: model.State = .init(gpa);
     defer s.deinit();
     const sub_id = (try s.addSubscription("free", "https://example.invalid/s/x")).id;
-    try s.applyMeta(sub_id, .{ .update_hours = 1, .announce = "72 servers", .support_url = "https://t.me/x" });
+    try s.applyMeta(sub_id, .{ .update_hours = 1, .announce = "72 servers", .support_url = "https://t.me/x", .expire_unix = 1797772572, .total_bytes = 0 });
     const g = try s.addServer(sub_id, .{
         .name = "Auto 1",
         .host = "1.example",
@@ -318,6 +327,8 @@ test "round trip keeps groups and what the provider said" {
     try std.testing.expectEqual(1, sub.update_hours);
     try std.testing.expectEqualStrings("72 servers", sub.announce);
     try std.testing.expectEqualStrings("https://t.me/x", sub.support_url);
+    try std.testing.expectEqual(1797772572, sub.expire_unix.?);
+    try std.testing.expectEqual(null, sub.total_bytes);
 }
 
 test "a config that cannot be read is set aside, not overwritten" {

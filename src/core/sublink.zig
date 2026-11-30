@@ -43,6 +43,7 @@ pub fn parseBody(gpa: std.mem.Allocator, body: []const u8) Error!Parsed {
     var interval: ?[]const u8 = null;
     var announce: ?[]const u8 = null;
     var support: ?[]const u8 = null;
+    var userinfo: ?[]const u8 = null;
     var it = std.mem.tokenizeAny(u8, text, "\r\n");
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t");
@@ -52,6 +53,7 @@ pub fn parseBody(gpa: std.mem.Allocator, body: []const u8) Error!Parsed {
                 .{ "#profile-update-interval:", &interval },
                 .{ "#announce:", &announce },
                 .{ "#support-url:", &support },
+                .{ "#subscription-userinfo:", &userinfo },
             };
             for (fields) |f| if (std.ascii.startsWithIgnoreCase(line, f[0])) {
                 f[1].* = line[f[0].len..];
@@ -74,7 +76,7 @@ pub fn parseBody(gpa: std.mem.Allocator, body: []const u8) Error!Parsed {
         .servers = try list.toOwnedSlice(a),
         .unsupported = unsupported,
         .malformed = malformed,
-        .meta = try metaFromHeaders(a, title, interval, announce, support),
+        .meta = try metaFromHeaders(a, title, interval, announce, support, userinfo),
     };
 }
 
@@ -418,9 +420,11 @@ fn outboundLink(a: std.mem.Allocator, ob: std.json.Value) LinkError!?Converted {
 
 /// What a provider says in its answer's headers (the ones Happ and v2rayN
 /// read): `profile-title`, `profile-update-interval` (hours),
-/// `announce`, `support-url`. Values may be plain or "base64:<text>".
-pub fn metaFromHeaders(a: std.mem.Allocator, title: ?[]const u8, interval: ?[]const u8, announce: ?[]const u8, support: ?[]const u8) !model.SubMeta {
+/// `announce`, `support-url`, `subscription-userinfo`. Values may be plain
+/// or "base64:<text>" (the last is always plain).
+pub fn metaFromHeaders(a: std.mem.Allocator, title: ?[]const u8, interval: ?[]const u8, announce: ?[]const u8, support: ?[]const u8, userinfo: ?[]const u8) !model.SubMeta {
     var meta: model.SubMeta = .{};
+    if (userinfo) |u| userInfo(&meta, u);
     // shown as text: emoji (no glyphs for them) and blank lines go
     if (title) |t| meta.title = try cleanName(a, try headerText(a, t));
     if (announce) |t| meta.announce = try cleanNote(a, try headerText(a, t));
@@ -434,6 +438,26 @@ pub fn metaFromHeaders(a: std.mem.Allocator, title: ?[]const u8, interval: ?[]co
             meta.support_url = try a.dupe(u8, url);
     }
     return meta;
+}
+
+/// "upload=1; download=2; total=3; expire=4": the end (0 for none) and the
+/// traffic; a field that does not parse is left out.
+fn userInfo(meta: *model.SubMeta, text: []const u8) void {
+    var up: ?u64 = null;
+    var down: ?u64 = null;
+    var fields = std.mem.tokenizeAny(u8, text, ";");
+    while (fields.next()) |raw| {
+        const f = std.mem.trim(u8, raw, " ");
+        const eq = std.mem.indexOfScalar(u8, f, '=') orelse continue;
+        const key = std.mem.trim(u8, f[0..eq], " ");
+        const val = std.mem.trim(u8, f[eq + 1 ..], " ");
+        const n = std.fmt.parseInt(u64, val, 10) catch continue;
+        if (std.ascii.eqlIgnoreCase(key, "upload")) up = n;
+        if (std.ascii.eqlIgnoreCase(key, "download")) down = n;
+        if (std.ascii.eqlIgnoreCase(key, "total")) meta.total_bytes = n;
+        if (std.ascii.eqlIgnoreCase(key, "expire")) meta.expire_unix = std.math.cast(i64, n) orelse 0;
+    }
+    if (meta.total_bytes != null) meta.used_bytes = (up orelse 0) +| (down orelse 0);
 }
 
 /// A provider's note as lines of text: each cleaned as a name is (emoji out,
@@ -1003,15 +1027,24 @@ test "subscription headers, plain and base64" {
     defer arena.deinit();
     const a = arena.allocator();
     // "BLACKWALL free" and "72 серверов, проверено 18.11, 02:07 МСК"
-    const m = try metaFromHeaders(a, "base64:QkxBQ0tXQUxMIGZyZWU=", " 1 ", "base64:NzIg0YHQtdGA0LLQtdGA0L7Qsiwg0L/RgNC+0LLQtdGA0LXQvdC+IDE4LjExLCAwMjowNyDQnNCh0Jo=", "https://t.me/BLACKWALLapp");
+    const m = try metaFromHeaders(a, "base64:QkxBQ0tXQUxMIGZyZWU=", " 1 ", "base64:NzIg0YHQtdGA0LLQtdGA0L7Qsiwg0L/RgNC+0LLQtdGA0LXQvdC+IDE4LjExLCAwMjowNyDQnNCh0Jo=", "https://t.me/BLACKWALLapp", "upload=0; download=0; total=0; expire=1797772572");
     try std.testing.expectEqualStrings("BLACKWALL free", m.title.?);
     try std.testing.expectEqual(1, m.update_hours.?);
     try std.testing.expectEqualStrings("72 серверов, проверено 18.11, 02:07 МСК", m.announce.?);
     try std.testing.expectEqualStrings("https://t.me/BLACKWALLapp", m.support_url.?);
-    const plain = try metaFromHeaders(a, "My VPN", "999", null, "javascript:alert(1)");
+    // the end, and traffic not counted (total 0)
+    try std.testing.expectEqual(1797772572, m.expire_unix.?);
+    try std.testing.expectEqual(0, m.total_bytes.?);
+    const plain = try metaFromHeaders(a, "My VPN", "999", null, "javascript:alert(1)", "upload=5;download=7; total=100; expire=0; junk=x");
     try std.testing.expectEqualStrings("My VPN", plain.title.?);
     try std.testing.expectEqual(168, plain.update_hours.?);
     try std.testing.expectEqual(null, plain.support_url);
+    try std.testing.expectEqual(0, plain.expire_unix.?);
+    try std.testing.expectEqual(12, plain.used_bytes.?);
+    try std.testing.expectEqual(100, plain.total_bytes.?);
+    const none = try metaFromHeaders(a, null, null, null, null, null);
+    try std.testing.expectEqual(null, none.expire_unix);
+    try std.testing.expectEqual(null, none.total_bytes);
 }
 
 test "xray json: the balancer the traffic goes to, and its fallback" {

@@ -280,7 +280,7 @@ final class Core {
      */
     private void fetch(JSONObject o) {
         String text = null;
-        String title = null, interval = null, announce = null, support = null;
+        String title = null, interval = null, announce = null, support = null, userinfo = null;
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(o.getString("url")).openConnection();
@@ -292,6 +292,7 @@ final class Core {
                 interval = c.getHeaderField("profile-update-interval");
                 announce = c.getHeaderField("announce");
                 support = c.getHeaderField("support-url");
+                userinfo = c.getHeaderField("subscription-userinfo");
                 try (InputStream in = c.getInputStream()) {
                     ByteArrayOutputStream body = new ByteArrayOutputStream();
                     byte[] buf = new byte[16384];
@@ -305,7 +306,7 @@ final class Core {
         } finally {
             if (c != null) c.disconnect();
         }
-        if (text != null) send("body", "id", o.optInt("id"), "text", text, "title", title, "interval", interval, "announce", announce, "support", support);
+        if (text != null) send("body", "id", o.optInt("id"), "text", text, "title", title, "interval", interval, "announce", announce, "support", support, "userinfo", userinfo);
         else send("body", "id", o.optInt("id"));
     }
 

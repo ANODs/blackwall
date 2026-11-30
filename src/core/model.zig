@@ -236,6 +236,11 @@ pub const SubMeta = struct {
     update_hours: ?u16 = null,
     announce: ?[]const u8 = null,
     support_url: ?[]const u8 = null,
+    /// `subscription-userinfo`: until when it works (0: no end), and the
+    /// traffic when the provider counts it (total 0: not counted)
+    expire_unix: ?i64 = null,
+    used_bytes: ?u64 = null,
+    total_bytes: ?u64 = null,
 };
 
 pub const State = struct {
@@ -638,6 +643,11 @@ pub const State = struct {
             const text = try dupeText(s.gpa, t);
             s.gpa.free(sub.support_url);
             sub.support_url = text;
+        }
+        if (meta.expire_unix) |e| sub.expire_unix = if (e > 0) e else null;
+        if (meta.total_bytes) |total| {
+            sub.total_bytes = if (total > 0) total else null;
+            sub.used_bytes = if (total > 0) meta.used_bytes orelse 0 else null;
         }
     }
 

@@ -677,7 +677,10 @@ public class Main extends Activity implements Core.Listener {
             final String name = sub.optString("name").isEmpty() ? getString(R.string.keys) : sub.optString("name");
             TextView text = (TextView) row.getChildAt(0);
             text.setText(name);
-            text.setTextColor(sub.optBoolean("failed") ? RED : DIM);
+            // an ended subscription (the provider's end has passed) shows as a failed one
+            final long expire = sub.optLong("expire");
+            final boolean ended = expire > 0 && expire <= System.currentTimeMillis() / 1000;
+            text.setTextColor(sub.optBoolean("failed") || ended ? RED : DIM);
             TextView note = (TextView) box.getChildAt(1);
             String announce = sub.optString("announce");
             note.setText(announce);
@@ -687,9 +690,11 @@ public class Main extends Activity implements Core.Listener {
             final String support = sub.optString("support");
             row.getChildAt(1).setOnClickListener(v -> {
                 PopupMenu m = new PopupMenu(Main.this, v);
+                // a subscription with an end: renewing it is where its provider says
+                if (expire > 0 && !support.isEmpty()) m.getMenu().add(0, 3, 0, R.string.renew);
                 if (link) m.getMenu().add(0, 1, 0, R.string.refresh);
                 if (link) m.getMenu().add(0, 2, 0, R.string.copy_link);
-                if (!support.isEmpty()) m.getMenu().add(0, 3, 0, R.string.support);
+                if (!support.isEmpty() && expire <= 0) m.getMenu().add(0, 3, 0, R.string.support);
                 m.getMenu().add(0, 4, 0, R.string.remove);
                 m.setOnMenuItemClickListener(item -> {
                     switch (item.getItemId()) {
