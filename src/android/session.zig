@@ -25,7 +25,10 @@
 //!   site {name, route, id}        a site's rule (made when new; route as
 //!                                 for "rule"); answered with the state
 //!   unsite {name}                 forget a site's rule
-//!   set {key, on | value}         failover, guard, exitcheck, rudirect, ipv6
+//!   set {key, on | value}         failover, guard, exitcheck, rudirect, ruapps,
+//!                                 simple, ipv6
+//!   installed {apps:[package]}    the applications on the device (for the
+//!                                 Russian ones that stay out of the VPN)
 //!   ping                          measure every server
 //!   connect / disconnect          the user's switch; answered with a plan
 //!   up {fd, mtu}                  the TUN the shell established for the plan
@@ -40,7 +43,10 @@
 //!            except (packages), ipv6, mtu
 //!   fetch    {id, url}: download this subscription and send its body
 //!   status   once a second while the TUN is up: counters, server in use
-//!            and where it exits ("exit", a country code once seen)
+//!            and where it exits ("exit", a country code once seen); in the
+//!            simple mode also "checked" (a real request went through the
+//!            server in use) and "dead" (the whole list was asked and none
+//!            carries traffic)
 //!   owner    {q, udp, la, lp, ra, rp}: which application owns this flow
 //!   note     {kind, n, skipped}: something to tell the user once
 //!
@@ -52,6 +58,12 @@
 //! server, no network, the DPI bypass). The DPI bypass happens inside the
 //! tunnel, so applications on it enter the VPN; so does everything while
 //! there are rules for sites, which only the tunnel can see.
+//!
+//! The simple mode (model.Settings.simple, how a new installation starts):
+//! nobody chooses a server. The tunnel's group is the best of the whole
+//! list (State.pool); what its checks find is kept with the servers
+//! (`followPool`), the server that works stays the main one, and when none
+//! of the group does the next ones of the list are brought (`nextBatch`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -67,8 +79,9 @@ const packet = core.ipstack.packet;
 const dns = core.ipstack.dns;
 const rulist = core.rulist;
 
-/// The id of the shell's "fetch" for the Russian list, not a subscription's.
+/// The ids of the shell's "fetch" for the Russian lists, not a subscription's.
 const ru_fetch_id = 2_000_000_000;
+const ru_apps_fetch_id = 2_000_000_001;
 
 const log = std.log.scoped(.android);
 
@@ -154,6 +167,26 @@ pub const Session = struct {
     dir: []u8 = &.{},
     /// the last try to fetch the Russian list
     ru_tried: i64 = 0,
+    ru_apps_tried: i64 = 0,
+    /// the applications on the device, as the shell said (packages)
+    installed: std.ArrayList([]u8) = .empty,
+    /// the Russian applications' list in use (loaded when first needed)
+    ru_apps: ?[]u8 = null,
+
+    // the simple mode
+    /// what of the group's checks was taken over already
+    pool_stamp: u32 = 0,
+    pool_exhausted: u32 = 0,
+    /// when the round over the list began in which no server worked yet
+    /// (unix seconds; 0: none under way)
+    round_unix: i64 = 0,
+    /// a whole round found no server that carries traffic
+    all_dead: bool = false,
+    /// the subscriptions were last downloaded again because of that
+    refetched: i64 = 0,
+    /// Connect waits this long (awake clock, ms) for the connection times
+    /// when no server is known to work; 0: not waiting
+    connect_at: i64 = 0,
     state: model.State,
     /// the user wants the VPN (or its guard) up; plans follow the changes
     active: bool = false,
@@ -216,6 +249,9 @@ pub const Session = struct {
     pub fn deinit(s: *Session) void {
         s.state.deinit();
         s.gpa.free(s.dir);
+        for (s.installed.items) |p| s.gpa.free(p);
+        s.installed.deinit(s.gpa);
+        if (s.ru_apps) |t| s.gpa.free(t);
     }
 
     // ------------------------------------------------------------ output
@@ -269,7 +305,16 @@ pub const Session = struct {
         if (is(m.cmd, "init")) {
             s.gpa.free(s.dir);
             s.dir = s.gpa.dupe(u8, m.dir) catch &.{};
-            _ = core.store.load(s.gpa, s.io, s.dir, &s.state) catch |err| log.warn("configuration not readable: {t}", .{err});
+            if (core.store.load(s.gpa, s.io, s.dir, &s.state)) |_| {
+                // the phone starts simple, a new installation and one that
+                // comes from a version without the mode alike: once, and
+                // then the switch in the settings is its user's
+                if (!s.state.settings.simple_met) {
+                    s.state.settings.simple = true;
+                    s.state.settings.simple_met = true;
+                    s.save();
+                }
+            } else |err| log.warn("configuration not readable: {t}", .{err});
             // what was up when the process went away is the shell's to restore
             s.refreshCarried();
             s.sendState();
@@ -283,6 +328,7 @@ pub const Session = struct {
             s.add(m.text orelse "");
         } else if (is(m.cmd, "body")) {
             if (m.id == ru_fetch_id) return s.applyList(m.text);
+            if (m.id == ru_apps_fetch_id) return s.applyApps(m.text);
             var arena: std.heap.ArenaAllocator = .init(s.gpa);
             defer arena.deinit();
             const headers = core.sublink.metaFromHeaders(arena.allocator(), m.title, m.interval, m.announce, m.support) catch null;
@@ -325,13 +371,30 @@ pub const Session = struct {
         } else if (is(m.cmd, "ping")) {
             s.probeAll();
             s.sendState();
+        } else if (is(m.cmd, "installed")) {
+            s.setInstalled(m.apps);
         } else if (is(m.cmd, "connect")) {
             s.active = true;
             s.state.settings.standby = false;
+            if (s.state.settings.simple) {
+                // a new connection starts with the best server of the list,
+                // not with the one the last connection ended on
+                s.state.settings.auto_server = null;
+                s.all_dead = false;
+                s.round_unix = 0;
+                if (s.t == null and !s.knowsWorking()) {
+                    // nothing is known to work: the connection times say
+                    // whom to ask first, and the fast servers answer in a
+                    // moment; nobody waits for the slow ones
+                    s.probeAll();
+                    if (s.probing) s.connect_at = Io.Clock.awake.now(s.io).toMilliseconds() + connect_wait_ms;
+                }
+            }
             s.save();
-            _ = s.sendPlan(true);
+            if (s.connect_at == 0) _ = s.sendPlan(true);
             s.sendState();
         } else if (is(m.cmd, "disconnect")) {
+            s.connect_at = 0;
             // a chosen server that left its subscription while in use goes now
             _ = s.state.dropVanishedChoice();
             // applications that may only use the VPN stay held after it
@@ -347,6 +410,7 @@ pub const Session = struct {
             // the VPN was taken away (another VPN, the system's switch):
             // nothing can be held, and nothing is set up again
             s.active = false;
+            s.connect_at = 0;
             s.state.settings.standby = false;
             s.plan_hash = 0;
             s.save();
@@ -382,6 +446,52 @@ pub const Session = struct {
         s.state.settings.ru_list_unix = Io.Clock.real.now(s.io).toSeconds();
         s.changed();
     }
+
+    /// The Russian applications' list, downloaded: as `applyList`.
+    fn applyApps(s: *Session, body: ?[]const u8) void {
+        const text = body orelse return;
+        if (!rulist.appsValid(text) or s.dir.len == 0) return;
+        var d = std.Io.Dir.cwd().openDir(s.io, s.dir, .{}) catch return;
+        defer d.close(s.io);
+        d.writeFile(s.io, .{ .sub_path = rulist.apps_file, .data = text }) catch |err| return log.warn("list not saved: {t}", .{err});
+        if (s.ru_apps) |old| s.gpa.free(old);
+        s.ru_apps = null;
+        s.state.settings.ru_apps_unix = Io.Clock.real.now(s.io).toSeconds();
+        s.changed();
+    }
+
+    fn setInstalled(s: *Session, apps: []const []const u8) void {
+        for (s.installed.items) |p| s.gpa.free(p);
+        s.installed.clearRetainingCapacity();
+        for (apps) |p| {
+            if (p.len == 0 or p.len > Owners.id_max) continue;
+            const copy = s.gpa.dupe(u8, p) catch return;
+            s.installed.append(s.gpa, copy) catch return s.gpa.free(copy);
+        }
+        // only the plan can change, and the list the shell shows
+        if (s.active) _ = s.sendPlan(false);
+        s.sendState();
+    }
+
+    /// Whether the installed application `id` is left out of the VPN as a
+    /// Russian one: on the list, the setting on, and no rule of its own.
+    fn ruApp(s: *Session, id: []const u8) bool {
+        if (!s.state.settings.ru_apps) return false;
+        if (s.state.appById(id)) |app| if (app.route != .default) return false;
+        if (s.ru_apps == null) s.ru_apps = rulist.loadApps(s.gpa, s.io, s.dir) catch return false;
+        return rulist.appListed(s.ru_apps.?, id);
+    }
+
+    /// A real request went through some server of the list, as far as the
+    /// kept checks say.
+    fn knowsWorking(s: *Session) bool {
+        for (s.state.servers.items) |sv| {
+            if (sv.available and sv.carried and sv.check.state == .ok) return true;
+        }
+        return false;
+    }
+
+    const connect_wait_ms = 3000;
 
     fn save(s: *Session) void {
         if (s.dir.len == 0) return;
@@ -529,6 +639,14 @@ pub const Session = struct {
             st.ipv6 = std.meta.stringToEnum(model.Ipv6Mode, m.value) orelse return;
         } else if (std.mem.eql(u8, m.key, "rudirect")) {
             st.ru_direct = m.on;
+        } else if (std.mem.eql(u8, m.key, "ruapps")) {
+            st.ru_apps = m.on;
+        } else if (std.mem.eql(u8, m.key, "simple")) {
+            st.simple = m.on;
+            // the other mode starts from its own choice
+            st.auto_server = null;
+            s.all_dead = false;
+            s.round_unix = 0;
         } else if (std.mem.eql(u8, m.key, "default")) {
             st.default_route = if (std.mem.eql(u8, m.value, "direct")) .direct else .auto;
         } else return;
@@ -590,6 +708,11 @@ pub const Session = struct {
         }
         const st = s.state.settings;
         const cur = s.state.currentServer();
+        // the installed applications the Russian list keeps out of the VPN
+        var outside: std.ArrayList([]const u8) = .empty;
+        for (s.installed.items) |p| {
+            if (s.ruApp(p)) outside.append(a, p) catch return;
+        }
         s.emit(.{
             .ev = "state",
             .servers = servers.items,
@@ -602,6 +725,9 @@ pub const Session = struct {
             .guard = st.protect_when_off,
             .exitcheck = st.check_exit,
             .rudirect = st.ru_direct,
+            .ruapps = st.ru_apps,
+            .outside = outside.items,
+            .simple = st.simple,
             .ipv6 = @tagName(st.ipv6),
             .direct = st.default_route == .direct,
             .standby = st.standby,
@@ -629,6 +755,11 @@ pub const Session = struct {
             // the bypass is done in the tunnel; direct is Android's own
             .direct => if (!narrow) except.append(a, app.id) catch return false,
             .default => {},
+        };
+        // the Russian applications without a rule of their own: outside
+        // the VPN, where they see the ordinary network and nothing of ours
+        if (!narrow) for (s.installed.items) |p| {
+            if (s.ruApp(p)) except.append(a, p) catch return false;
         };
         const need = s.active and (!narrow or only.items.len > 0);
         // 9000 unless set: the tunnel ends inside this app, so the path to the
@@ -699,8 +830,18 @@ pub const Session = struct {
     fn start(s: *Session, fd: c.fd_t, mtu: u16) !void {
         const ru = try rulist.load(s.gpa, s.io, s.dir);
         defer s.gpa.free(ru);
+        // the simple mode: the server this tunnel starts with stays its
+        // main one while nothing is seen against it, whatever the
+        // connection times still coming in say
+        if (s.state.settings.simple and !s.state.settings.standby and s.state.settings.auto_server == null) {
+            var one: [1]u32 = undefined;
+            const ids = s.state.pool(&one);
+            if (ids.len > 0) s.state.settings.auto_server = ids[0];
+        }
         var b = try routes.build(s.gpa, &s.state, ru);
         errdefer b.deinit();
+        s.pool_stamp = 0;
+        s.pool_exhausted = 0;
         s.ask_owners.store(s.needsOwners(), .release);
         const t = try tunnel.Tunnel.create(s.gpa, s.io, .{
             .mtu = mtu,
@@ -764,7 +905,88 @@ pub const Session = struct {
     }
 
     /// What a status says, to tell whether there is anything new to say.
-    const Seen = struct { down: u64 = 0, sent: u64 = 0, active: u32 = 0, server: u32 = 0, member: u16 = 0, exit: [2]u8 = "??".*, switches: u32 = 0, standby: bool = false };
+    const Seen = struct { down: u64 = 0, sent: u64 = 0, active: u32 = 0, server: u32 = 0, member: u16 = 0, exit: [2]u8 = "??".*, switches: u32 = 0, standby: bool = false, checked: bool = false, dead: bool = false };
+
+    /// The plan Connect held back while the connection times came in.
+    fn connectNow(s: *Session) void {
+        s.connect_at = 0;
+        if (!s.active) return;
+        _ = s.sendPlan(true);
+        s.sendState();
+    }
+
+    /// The simple mode, once a second while the tunnel is up: what the
+    /// group's checks found is kept with the servers; the server in use,
+    /// once a real request went through it, becomes the one to keep; and
+    /// when no server of the group carries traffic, the next ones of the
+    /// list are brought.
+    fn followPool(s: *Session, t: *tunnel.Tunnel, now_s: i64) void {
+        const b = s.built orelse return;
+        const checks = t.mainChecks();
+        var news = false;
+        var rebuild = false;
+        if (checks.stamp != s.pool_stamp) {
+            s.pool_stamp = checks.stamp;
+            const n = @min(checks.len, b.cfg.main.len);
+            // a group of the provider's is as good as its best server:
+            // the failures first, then what works over them
+            for ([_]bool{ false, true }) |ok| {
+                for (checks.marks[0..n], b.cfg.main[0..n]) |m, i| {
+                    if (m.state == .unknown or (m.state == .ok) != ok) continue;
+                    const cost: u32 = if (ok and m.reply_ms != 0) @intCast(@min(m.cost(), std.math.maxInt(u32))) else 0;
+                    news = s.state.recordCheck(b.ids[i], if (ok) .ok else .failed, cost, now_s) or news;
+                }
+            }
+        }
+        const in_use = routes.inUse(&b, t);
+        if (in_use.server != 0 and t.mainVerified()) {
+            if (s.all_dead or s.round_unix != 0) news = true;
+            s.all_dead = false;
+            s.round_unix = 0;
+            if (s.state.settings.auto_server != in_use.server) {
+                s.state.settings.auto_server = in_use.server;
+                news = true;
+                rebuild = true;
+            }
+        }
+        if (checks.exhausted != s.pool_exhausted) {
+            s.pool_exhausted = checks.exhausted;
+            rebuild = s.nextBatch(&b, now_s) or rebuild;
+            news = true;
+        }
+        if (news) s.save();
+        if (rebuild) s.applyRoutes();
+        if (news) s.sendState();
+    }
+
+    /// No server of the group carries traffic. True when the list has
+    /// servers this round did not ask yet: they are the next group. When it
+    /// has none, the whole list said no: the subscriptions are downloaded
+    /// again (not more often than every ten minutes), and the group keeps
+    /// trying its own servers, waiting longer each time.
+    fn nextBatch(s: *Session, b: *const routes.Built, now_s: i64) bool {
+        if (s.round_unix == 0) s.round_unix = now_s;
+        // a server that did not even accept a connection was not asked for
+        // a page: it said no all the same
+        for (b.cfg.main) |i| _ = s.state.recordCheck(b.ids[i], .failed, 0, now_s);
+        s.state.settings.auto_server = null;
+        for (s.state.servers.items) |sv| {
+            if (!sv.available or !sv.carried or sv.link.len == 0) continue;
+            if (sv.check.state != .failed or sv.check.unix < s.round_unix) return true;
+        }
+        log.warn("no server of the list carries traffic", .{});
+        s.round_unix = 0;
+        s.all_dead = true;
+        if (now_s - s.refetched >= refetch_s) {
+            s.refetched = now_s;
+            for (s.state.subs.items) |sub| {
+                if (sub.url.len > 0) s.emit(.{ .ev = "fetch", .id = sub.id, .url = sub.url });
+            }
+        }
+        return false;
+    }
+
+    const refetch_s = 600;
 
     /// A status a second while something moves or the window watches; one
     /// more when it stops (the speed falls to zero); then silence, so an
@@ -784,7 +1006,14 @@ pub const Session = struct {
                 s.ru_tried = now_s;
                 s.emit(.{ .ev = "fetch", .id = ru_fetch_id, .url = rulist.url });
             }
+            if (s.state.settings.ru_apps and now_s - s.state.settings.ru_apps_unix >= rulist.refresh_s and now_s - s.ru_apps_tried >= 3600) {
+                s.ru_apps_tried = now_s;
+                s.emit(.{ .ev = "fetch", .id = ru_apps_fetch_id, .url = rulist.apps_url });
+            }
+            // Connect waited for the connection times long enough
+            if (s.connect_at != 0 and (!s.probing or Io.Clock.awake.now(s.io).toMilliseconds() >= s.connect_at)) s.connectNow();
             const t = s.t orelse continue;
+            if (s.state.settings.simple and !s.state.settings.standby) s.followPool(t, now_s);
             const b = s.built orelse continue;
             const in_use = routes.inUse(&b, t);
             const now: Seen = .{
@@ -796,6 +1025,8 @@ pub const Session = struct {
                 .exit = in_use.exit,
                 .switches = t.mainSwitches(),
                 .standby = s.state.settings.standby,
+                .checked = t.mainVerified(),
+                .dead = s.all_dead,
             };
             // where it exits, once a request through it said: kept with the server
             if (in_use.server != 0 and s.state.recordExit(in_use.server, in_use.member, in_use.exit)) {
@@ -815,6 +1046,8 @@ pub const Session = struct {
                 .member = now.member,
                 .exit = if (model.knownCountry(now.exit)) &now.exit else "",
                 .switches = now.switches,
+                .checked = now.checked,
+                .dead = now.dead,
                 .fault = @tagName(fault),
             });
             quiet = !moved;
@@ -954,9 +1187,12 @@ pub const Session = struct {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
         s.probing = false;
-        // "the fastest" is settled while nothing is carried: a connection
-        // must not hop between servers because a measurement moved
-        if (s.t == null or s.state.settings.auto_server == null) {
+        if (s.state.settings.simple) {
+            // the order of the reserve follows the times; the server in use stays
+            if (s.connect_at != 0) s.connectNow() else s.applyRoutes();
+        } else if (s.t == null or s.state.settings.auto_server == null) {
+            // "the fastest" is settled while nothing is carried: a connection
+            // must not hop between servers because a measurement moved
             const id: ?u32 = if (s.state.fastest()) |sv| sv.id else null;
             if (id != s.state.settings.auto_server) {
                 s.state.settings.auto_server = id;
@@ -1078,7 +1314,19 @@ test "the shell's side of a session: keys, rules, plans" {
     var line: [1024]u8 = undefined;
 
     sh.say(try std.fmt.bufPrint(&line, "{{\"cmd\":\"init\",\"dir\":\"{s}\"}}", .{dir}));
-    (try sh.expect("state")).deinit();
+    {
+        // a new installation starts in the simple mode
+        const st = try sh.expect("state");
+        defer st.deinit();
+        try std.testing.expect(st.value.object.get("simple").?.bool);
+    }
+    // this test is about the full one
+    sh.say("{\"cmd\":\"set\",\"key\":\"simple\",\"on\":false}");
+    {
+        const st = try sh.expect("state");
+        defer st.deinit();
+        try std.testing.expect(!st.value.object.get("simple").?.bool);
+    }
 
     sh.say("{\"cmd\":\"add\",\"text\":\"" ++ test_link ++ "\\nwireguard://x\"}");
     {
@@ -1342,4 +1590,208 @@ test "an owner's answer reaches the flow that asked; no answer is no owner" {
     _ = c.close(fds[1]);
     th.join();
     ended = true;
+}
+
+test "the simple mode: Russian applications stay outside the VPN, Connect needs no choice" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var fds: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    var s: Session = .init(gpa, io, fds[0]);
+    defer s.deinit();
+    const th = try std.Thread.spawn(.{}, Session.run, .{&s});
+    defer {
+        _ = c.close(fds[1]);
+        th.join();
+        _ = c.close(fds[0]);
+    }
+    var sh: Shell = .{ .fd = fds[1], .gpa = gpa };
+    defer sh.buf.deinit(gpa);
+    var line: [1024]u8 = undefined;
+
+    sh.say(try std.fmt.bufPrint(&line, "{{\"cmd\":\"init\",\"dir\":\"{s}\"}}", .{dir}));
+    (try sh.expect("state")).deinit();
+    sh.say("{\"cmd\":\"installed\",\"apps\":[\"ru.sberbankmobile\",\"com.android.chrome\",\"com.yandex.browser\",\"ru.ozon.app.android\"]}");
+    {
+        const st = try sh.expect("state");
+        defer st.deinit();
+        try std.testing.expectEqual(2, st.value.object.get("outside").?.array.items.len);
+        try std.testing.expect(st.value.object.get("ruapps").?.bool);
+    }
+    // a rule of the user's own wins over the list
+    sh.say("{\"cmd\":\"rule\",\"app\":\"ru.ozon.app.android\",\"route\":\"vpn\"}");
+    try sh.untilRule("ru.ozon.app.android", true);
+    sh.say("{\"cmd\":\"add\",\"text\":\"" ++ test_link ++ "\"}");
+    (try sh.expect("note")).deinit();
+    // no server is known to work: Connect asks for the connection times
+    // first, and the plan follows them
+    sh.say("{\"cmd\":\"connect\"}");
+    {
+        const p = try sh.expect("plan");
+        defer p.deinit();
+        try std.testing.expect(p.value.object.get("need").?.bool);
+        const except = p.value.object.get("except").?.array.items;
+        try std.testing.expectEqual(1, except.len);
+        try std.testing.expectEqualStrings("ru.sberbankmobile", except[0].string);
+    }
+    var tun: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.DGRAM, 0, &tun));
+    defer _ = c.close(tun[1]);
+    sh.say(try std.fmt.bufPrint(&line, "{{\"cmd\":\"up\",\"fd\":{d},\"mtu\":1500}}", .{tun[0]}));
+    {
+        const st = try sh.expect("status");
+        defer st.deinit();
+        try std.testing.expect(st.value.object.get("up").?.bool);
+        // nothing went through the server yet
+        try std.testing.expect(!st.value.object.get("checked").?.bool);
+        try std.testing.expect(!st.value.object.get("dead").?.bool);
+    }
+    // the list off: nobody is left out
+    sh.say("{\"cmd\":\"set\",\"key\":\"ruapps\",\"on\":false}");
+    {
+        const p = try sh.expect("plan");
+        defer p.deinit();
+        try std.testing.expectEqual(0, p.value.object.get("except").?.array.items.len);
+    }
+}
+
+test "the simple mode comes once over an older configuration, and a switch off is kept" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    {
+        // what a version without the mode left: a server chosen by hand
+        var old: core.model.State = .init(gpa);
+        defer old.deinit();
+        const sb = try old.addSubscription("Keys", "");
+        const sv = try old.addServer(sb.id, .{ .name = "NL", .host = "nl.example", .port = 443, .protocol = .vless, .security = .reality });
+        old.settings.selected_server = sv.id;
+        try core.store.save(gpa, io, dir, &old);
+    }
+    for ([_]bool{ true, false }) |simple| {
+        var fds: [2]c.fd_t = undefined;
+        try std.testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+        var s: Session = .init(gpa, io, fds[0]);
+        defer s.deinit();
+        const th = try std.Thread.spawn(.{}, Session.run, .{&s});
+        defer {
+            _ = c.close(fds[1]);
+            th.join();
+            _ = c.close(fds[0]);
+        }
+        var sh: Shell = .{ .fd = fds[1], .gpa = gpa };
+        defer sh.buf.deinit(gpa);
+        var line: [1024]u8 = undefined;
+        sh.say(try std.fmt.bufPrint(&line, "{{\"cmd\":\"init\",\"dir\":\"{s}\"}}", .{dir}));
+        {
+            const st = try sh.expect("state");
+            defer st.deinit();
+            try std.testing.expectEqual(simple, st.value.object.get("simple").?.bool);
+        }
+        // the choice made in the full window is still there
+        try std.testing.expect(s.state.settings.selected_server != null);
+        if (!simple) break;
+        sh.say("{\"cmd\":\"set\",\"key\":\"simple\",\"on\":false}");
+        const st = try sh.expect("state");
+        defer st.deinit();
+        try std.testing.expect(!st.value.object.get("simple").?.bool);
+    }
+}
+
+test "the simple mode: when no server of the group works the next ones come, and a whole round ends in a wait" {
+    const gpa = std.testing.allocator;
+    // nobody listens: what the session says goes nowhere
+    var s: Session = .init(gpa, std.testing.io, -1);
+    defer s.deinit();
+    const sub = try s.state.addSubscription("t", "");
+    const tpl = "vless://11111111-2222-3333-4444-555555555555@s{d}.example:443?type=tcp&security=reality&flow=xtls-rprx-vision&sni=www.microsoft.com&pbk=jFuNsxsFdIt0Xig5jM1PAOIpJPKvJg9nU2PAMD5dPm8&sid=ab12#X";
+    var link: [256]u8 = undefined;
+    var host: [32]u8 = undefined;
+    for (0..15) |i| _ = try s.state.addServer(sub.id, .{ .name = "x", .host = try std.fmt.bufPrint(&host, "s{d}.example", .{i}), .port = 443, .protocol = .vless, .link = try std.fmt.bufPrint(&link, tpl, .{i}) });
+    s.state.settings.simple = true;
+    s.state.settings.auto_server = s.state.servers.items[0].id;
+
+    var b = try routes.build(gpa, &s.state, "");
+    try std.testing.expectEqual(core.failover.max_members, b.cfg.main.len);
+    // the eleven said no: four are left to ask
+    try std.testing.expect(s.nextBatch(&b, 1000));
+    try std.testing.expect(s.state.settings.auto_server == null and !s.all_dead);
+    b.deinit();
+    b = try routes.build(gpa, &s.state, "");
+    defer b.deinit();
+    for (b.cfg.main[0..4]) |i| try std.testing.expect(s.state.serverById(b.ids[i]).?.check.state == .unknown);
+    // they say no as well: the whole list did
+    try std.testing.expect(!s.nextBatch(&b, 1010));
+    try std.testing.expect(s.all_dead);
+    try std.testing.expectEqual(0, s.round_unix);
+    // the next round asks everybody again, the longest silent first
+    try std.testing.expect(s.nextBatch(&b, 1300));
+}
+
+test "the simple mode against real servers: the one that carries traffic is found and kept" {
+    // BLACKWALL_POOL_E2E: links, one a line, of which only the one named
+    // GOOD works (a local Xray, say); skipped without it.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const env = std.c.getenv("BLACKWALL_POOL_E2E") orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var fds: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    var s: Session = .init(gpa, io, fds[0]);
+    defer s.deinit();
+    const th = try std.Thread.spawn(.{}, Session.run, .{&s});
+    defer {
+        _ = c.close(fds[1]);
+        th.join();
+        _ = c.close(fds[0]);
+    }
+    var sh: Shell = .{ .fd = fds[1], .gpa = gpa };
+    defer sh.buf.deinit(gpa);
+    var line: [8192]u8 = undefined;
+
+    sh.say(try std.fmt.bufPrint(&line, "{{\"cmd\":\"init\",\"dir\":\"{s}\"}}", .{dir}));
+    (try sh.expect("state")).deinit();
+    const add = try std.json.Stringify.valueAlloc(gpa, .{ .cmd = "add", .text = std.mem.span(env) }, .{});
+    defer gpa.free(add);
+    sh.say(add);
+    (try sh.expect("note")).deinit();
+    sh.say("{\"cmd\":\"connect\"}");
+    (try sh.expect("plan")).deinit();
+    var tun: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF.UNIX, c.SOCK.DGRAM, 0, &tun));
+    defer _ = c.close(tun[1]);
+    sh.say(try std.fmt.bufPrint(&line, "{{\"cmd\":\"up\",\"fd\":{d},\"mtu\":1500}}", .{tun[0]}));
+    sh.say("{\"cmd\":\"watch\",\"on\":true}");
+    const began = Io.Clock.awake.now(io).toMilliseconds();
+    const server: u32 = while (true) {
+        const st = try sh.expect("status");
+        defer st.deinit();
+        if (st.value.object.get("checked").?.bool) break @intCast(st.value.object.get("server").?.integer);
+        if (Io.Clock.awake.now(io).toMilliseconds() - began > 90_000) return error.Timeout;
+    };
+    std.debug.print("a working server was in use after {d} ms\n", .{Io.Clock.awake.now(io).toMilliseconds() - began});
+    s.mutex.lockUncancelable(io);
+    defer s.mutex.unlock(io);
+    const sv = s.state.serverById(server).?;
+    try std.testing.expectEqualStrings("GOOD", sv.name);
+    try std.testing.expect(sv.check.state == .ok);
+    for (s.state.servers.items) |other| {
+        std.debug.print("{s}: {t}, connects in {?d} ms\n", .{ other.name, other.check.state, other.ping_ms });
+        if (other.id != server) try std.testing.expect(other.check.state != .ok);
+    }
 }

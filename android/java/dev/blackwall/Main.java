@@ -59,6 +59,19 @@ public class Main extends Activity implements Core.Listener {
 
     private Core core;
     private FrameLayout content;
+    private LinearLayout nav;
+    /**
+     * Which window this is: the simple one (a switch and nothing to choose,
+     * how a new installation starts) or the full one with its tabs; not
+     * known until the core's first state.
+     */
+    private static final int UNKNOWN = 0, SIMPLE = 1, FULL = 2;
+    private int mode = UNKNOWN;
+    /** the simple mode: connect once the subscription just added has servers */
+    private boolean pendingConnect;
+    /** opened by a link before the mode was known */
+    private boolean linkOpened;
+    private View serverChip;
     private final ImageView[] tabs = new ImageView[4];
     private int screen = -1;
     /** the settings' "Advanced" unfolded */
@@ -85,7 +98,7 @@ public class Main extends Activity implements Core.Listener {
         root.setBackgroundColor(BG);
         content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        LinearLayout nav = new LinearLayout(this);
+        nav = new LinearLayout(this);
         int[] kinds = {Glyph.POWER, Glyph.APPS, Glyph.GLOBE, Glyph.SLIDERS};
         for (int i = 0; i < tabs.length; i++) {
             final int which = i;
@@ -108,7 +121,11 @@ public class Main extends Activity implements Core.Listener {
             });
         }
         setContentView(root);
-        show(saved == null ? CONNECT : saved.getInt("screen", CONNECT));
+        // the tabs come with the full mode, once the core said which it is
+        if (core.state.has("simple")) mode = core.state.optBoolean("simple") ? SIMPLE : FULL;
+        nav.setVisibility(mode == FULL ? View.VISIBLE : View.GONE);
+        int first = saved == null ? CONNECT : saved.getInt("screen", CONNECT);
+        show(mode != FULL && first != SETTINGS ? CONNECT : first);
         // not again when the system rebuilds the screen with the same intent
         if (saved == null) open(getIntent());
     }
@@ -133,8 +150,31 @@ public class Main extends Activity implements Core.Listener {
         if ((in.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         String url = Core.subscriptionOf(in.getDataString());
         if (url == null) return;
-        core.send("add", "text", url);
-        show(SERVERS);
+        add(url);
+        if (mode == FULL) show(SERVERS);
+        else if (mode == UNKNOWN) linkOpened = true;
+    }
+
+    /**
+     * A subscription address or keys, as typed, pasted, scanned or opened.
+     * In the simple mode nothing more is asked: the VPN comes up as soon as
+     * there are servers.
+     */
+    private void add(String text) {
+        if (mode != FULL) pendingConnect = true;
+        core.send("add", "text", text);
+    }
+
+    /** The window follows the mode the core is in. */
+    private void applyMode() {
+        if (!core.state.has("simple")) return;
+        int now = core.state.optBoolean("simple") ? SIMPLE : FULL;
+        if (now == mode) return;
+        mode = now;
+        nav.setVisibility(now == FULL ? View.VISIBLE : View.GONE);
+        int at = now == SIMPLE && screen != SETTINGS ? CONNECT : screen;
+        screen = -1;
+        show(at < 0 ? CONNECT : at);
     }
 
     @Override
@@ -147,6 +187,7 @@ public class Main extends Activity implements Core.Listener {
     protected void onStart() {
         super.onStart();
         core.listen(this);
+        applyMode();
         core.send("state");
         // the time connected ticks on screen; hidden, the core goes quiet
         core.send("watch", "on", true);
@@ -197,8 +238,25 @@ public class Main extends Activity implements Core.Listener {
     public void onCore(String ev, JSONObject o) {
         switch (ev) {
             case "state":
+                applyMode();
+                if (linkOpened) {
+                    linkOpened = false;
+                    if (mode == FULL) {
+                        pendingConnect = false;
+                        show(SERVERS);
+                    }
+                }
+                if (pendingConnect && mode == SIMPLE) {
+                    JSONArray list = o.optJSONArray("servers");
+                    if (list != null && list.length() > 0) {
+                        pendingConnect = false;
+                        if (!o.optBoolean("active") || o.optBoolean("standby")) startVpn();
+                    }
+                }
+                refresh();
+                break;
             case "status":
-                if (ev.equals("status") && o.optBoolean("failed")) toast(getString(R.string.n_start));
+                if (o.optBoolean("failed")) toast(getString(R.string.n_start));
                 refresh();
                 break;
             case "note":
@@ -231,9 +289,11 @@ public class Main extends Activity implements Core.Listener {
                 toast(skipped > 0 ? getString(R.string.n_updated_skipped, n, skipped) : getString(R.string.n_updated, n));
                 break;
             case "failed":
+                pendingConnect = false;
                 toast(getString(R.string.n_failed));
                 break;
             case "empty":
+                pendingConnect = false;
                 toast(getString(R.string.n_empty));
                 break;
         }
@@ -266,9 +326,11 @@ public class Main extends Activity implements Core.Listener {
         col.addView(timer, new LinearLayout.LayoutParams(MATCH, dp(48)));
 
         LinearLayout chip = new LinearLayout(this);
+        serverChip = chip;
         chip.setGravity(Gravity.CENTER_VERTICAL);
         chip.setPadding(dp(8), dp(8), dp(8), dp(8));
-        chip.setOnClickListener(v -> show(SERVERS));
+        // the simple mode has no servers to choose among
+        if (mode == FULL) chip.setOnClickListener(v -> show(SERVERS));
         serverCc = badge();
         chip.addView(serverCc);
         serverName = label("", 17, TEXT);
@@ -278,9 +340,11 @@ public class Main extends Activity implements Core.Listener {
         chip.addView(serverName, margins(WRAP, WRAP, 12, 0, 10, 0));
         serverPing = label("", 14, DIM);
         chip.addView(serverPing);
-        ImageView go = new ImageView(this);
-        go.setImageDrawable(glyph(Glyph.CHEVRON, DIM, 18));
-        chip.addView(go, margins(WRAP, WRAP, 6, 0, 0, 0));
+        if (mode == FULL) {
+            ImageView go = new ImageView(this);
+            go.setImageDrawable(glyph(Glyph.CHEVRON, DIM, 18));
+            chip.addView(go, margins(WRAP, WRAP, 6, 0, 0, 0));
+        }
         col.addView(chip, new LinearLayout.LayoutParams(WRAP, WRAP));
         col.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
 
@@ -290,7 +354,12 @@ public class Main extends Activity implements Core.Listener {
         down = rateCell(card, Glyph.DOWN);
         up = rateCell(card, Glyph.UP);
         col.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
-        return col;
+        if (mode != SIMPLE) return col;
+        // no tabs: the settings are behind a mark in the corner
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(col, new FrameLayout.LayoutParams(MATCH, MATCH));
+        frame.addView(button(Glyph.SLIDERS, DIM, v -> show(SETTINGS)), new FrameLayout.LayoutParams(dp(56), dp(56), Gravity.TOP | Gravity.END));
+        return frame;
     }
 
     private TextView rateCell(LinearLayout card, int kind) {
@@ -311,8 +380,14 @@ public class Main extends Activity implements Core.Listener {
         boolean tun = st.optBoolean("up"), held = tun && st.optBoolean("standby");
         boolean wanted = s.optBoolean("active") && !s.optBoolean("standby");
         int look = tun && !held ? PowerButton.ON : wanted ? PowerButton.BUSY : held ? PowerButton.GUARD : PowerButton.OFF;
+        // the simple mode is on only once a real request went through the
+        // server it took; until then it is still choosing
+        if (mode == SIMPLE && look == PowerButton.ON) {
+            if (st.optBoolean("dead")) look = PowerButton.FAIL;
+            else if (!st.optBoolean("checked")) look = PowerButton.BUSY;
+        }
         power.setLook(look);
-        guard.setText(look == PowerButton.GUARD ? getString(R.string.st_guard) : "");
+        guard.setText(look == PowerButton.GUARD ? getString(R.string.st_guard) : look == PowerButton.FAIL ? getString(R.string.st_dead) : "");
 
         long secs = core.upSince == 0 ? 0 : (SystemClock.elapsedRealtime() - core.upSince) / 1000;
         timer.setText(look == PowerButton.ON
@@ -322,7 +397,8 @@ public class Main extends Activity implements Core.Listener {
         JSONObject sv = core.server(look == PowerButton.ON ? st.optInt("server") : 0);
         // a group in use: where its server in use exits, once seen
         String exit = sv != null ? st.optString("exit") : "";
-        if (sv == null) sv = core.server(s.optInt("current"));
+        if (sv == null && mode != SIMPLE) sv = core.server(s.optInt("current"));
+        serverChip.setVisibility(sv == null ? View.INVISIBLE : View.VISIBLE);
         showBadge(serverCc, sv, exit);
         serverName.setText(sv == null ? "" : sv.optString("name"));
         serverPing.setText(sv == null || sv.isNull("ping") ? "" : sv.optInt("ping") + " ms");
@@ -339,14 +415,37 @@ public class Main extends Activity implements Core.Listener {
         }
         JSONArray list = s.optJSONArray("servers");
         if (list == null || list.length() == 0) {
+            if (mode != FULL) {
+                // what was just copied is what the user came with
+                String link = clipLink();
+                if (link != null) add(link);
+                else addDialog();
+                return;
+            }
             show(SERVERS);
             addDialog();
             return;
         }
+        startVpn();
+    }
+
+    private void startVpn() {
         // the system asks once whether this app may be a VPN
         Intent consent = VpnService.prepare(this);
         if (consent != null) startActivityForResult(consent, 1);
         else connect();
+    }
+
+    /** A subscription address or a key on the clipboard, or null. */
+    private String clipLink() {
+        try {
+            ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null) return null;
+            String text = clip.getItemAt(0).getText().toString().trim();
+            return text.matches("(?is)^(https?|vless|vmess|trojan|ss|hysteria2|hy2|tuic|wireguard|wg)://.*") ? text : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     @Override
@@ -462,17 +561,14 @@ public class Main extends Activity implements Core.Listener {
         in.setTextSize(15);
         in.setGravity(Gravity.TOP);
         // what was just copied, when it is what this field takes
-        ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
-        if (clip != null && clip.getItemCount() > 0 && clip.getItemAt(0).getText() != null) {
-            String text = clip.getItemAt(0).getText().toString().trim();
-            if (text.matches("(?is)^(https?|vless|vmess|trojan|ss|hysteria2|hy2|tuic|wireguard|wg)://.*")) in.setText(text);
-        }
+        String copied = clipLink();
+        if (copied != null) in.setText(copied);
         FrameLayout box = new FrameLayout(this);
         box.setPadding(dp(20), dp(12), dp(20), 0);
         box.addView(in);
         new AlertDialog.Builder(this)
                 .setView(box)
-                .setPositiveButton(R.string.add, (dlg, w) -> core.send("add", "text", in.getText().toString()))
+                .setPositiveButton(R.string.add, (dlg, w) -> add(in.getText().toString()))
                 .setNegativeButton(R.string.cancel, null)
                 .setNeutralButton(R.string.qr, (dlg, w) -> qrChoice())
                 .show();
@@ -507,7 +603,7 @@ public class Main extends Activity implements Core.Listener {
     /** What a scan found: added as it is. */
     private void scanned(String text) {
         if (text == null) return;
-        core.send("add", "text", text);
+        add(text);
     }
 
     private final class ServerAdapter extends BaseAdapter {
@@ -772,6 +868,8 @@ public class Main extends Activity implements Core.Listener {
     private final class AppAdapter extends BaseAdapter {
         private final ArrayList<AppInfo> rows = new ArrayList<>();
         private final HashMap<String, String> routes = new HashMap<>();
+        /** left out of the VPN by the list of Russian applications */
+        private final HashSet<String> outside = new HashSet<>();
         /** sites with their routes, in the order they were added */
         private final ArrayList<String[]> sites = new ArrayList<>();
         private boolean direct;
@@ -789,6 +887,9 @@ public class Main extends Activity implements Core.Listener {
                 JSONObject r = rules.optJSONObject(i);
                 routes.put(r.optString("app"), r.optString("route"));
             }
+            outside.clear();
+            JSONArray out = state.optJSONArray("outside");
+            for (int i = 0; out != null && i < out.length(); i++) outside.add(out.optString(i));
             direct = state.optBoolean("direct");
             // applications with a rule of their own come first
             rows.clear();
@@ -874,7 +975,9 @@ public class Main extends Activity implements Core.Listener {
             h.icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
             h.icon.setImageDrawable(a.icon);
             h.name.setText(a.name);
-            h.star.setImageDrawable(routeGlyph(routes.get(a.pkg)));
+            String rule = routes.get(a.pkg);
+            // no rule of its own, and the list keeps it outside: direct, dimmed
+            h.star.setImageDrawable(rule == null && outside.contains(a.pkg) ? glyph(Glyph.DIRECT, DIM, 20) : routeGlyph(rule));
             old.setOnClickListener(v -> routeMenu(v, false, (route) -> core.send("rule", "app", a.pkg, "name", a.name, "route", route)));
             return old;
         }
@@ -931,7 +1034,30 @@ public class Main extends Activity implements Core.Listener {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(20), dp(16), dp(20), dp(16));
 
-        col.addView(caption(R.string.sec_connection, true));
+        col.addView(caption(R.string.sec_mode, true));
+        col.addView(toggle(R.string.s_simple, R.string.s_simple_d, mode == SIMPLE, "simple"));
+        if (mode == SIMPLE) {
+            // nothing to set: the subscription, and what any app must have
+            col.addView(caption(R.string.sec_subscription, false));
+            StringBuilder names = new StringBuilder();
+            JSONArray subs = s.optJSONArray("subs");
+            for (int i = 0; subs != null && i < subs.length(); i++) {
+                String n = subs.optJSONObject(i).optString("name");
+                if (n.isEmpty()) continue;
+                if (names.length() > 0) names.append(", ");
+                names.append(n);
+            }
+            View sub = setting(names.length() > 0 ? names.toString() : getString(R.string.s_sub), getString(R.string.s_sub_d),
+                    button(Glyph.REFRESH, DIM, v -> core.send("refresh")));
+            sub.setOnClickListener(v -> addDialog());
+            col.addView(sub);
+            about(col);
+            ScrollView simple = new ScrollView(this);
+            simple.addView(col);
+            return simple;
+        }
+
+        col.addView(caption(R.string.sec_connection, false));
         col.addView(toggle(R.string.s_failover, R.string.s_failover_d, s.optBoolean("failover", true), "failover"));
         col.addView(toggle(R.string.s_exit, R.string.s_exit_d, s.optBoolean("exitcheck", true), "exitcheck"));
 
@@ -953,6 +1079,7 @@ public class Main extends Activity implements Core.Listener {
 
         col.addView(caption(R.string.sec_routes, false));
         col.addView(toggle(R.string.s_rudirect, R.string.s_rudirect_d, s.optBoolean("rudirect", true), "rudirect"));
+        col.addView(toggle(R.string.s_ruapps, R.string.s_ruapps_d, s.optBoolean("ruapps", true), "ruapps"));
 
         final String[] modes = {"block", "tunnel", "system"};
         final int[] labels = {R.string.ipv6_block, R.string.ipv6_tunnel, R.string.ipv6_system};
@@ -978,6 +1105,14 @@ public class Main extends Activity implements Core.Listener {
         col.addView(fold(R.string.sec_advanced, more));
         col.addView(more);
 
+        about(col);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        return scroll;
+    }
+
+    /** The end of the settings in either mode: the report, the policy, the version. */
+    private void about(LinearLayout col) {
         col.addView(caption(R.string.sec_about, false));
         ImageView send = new ImageView(this);
         send.setImageDrawable(glyph(Glyph.CHEVRON, DIM, 18));
@@ -1018,9 +1153,6 @@ public class Main extends Activity implements Core.Listener {
         TextView version = label("BLACKWALL " + Core.version(this), 12, DIM);
         version.setPadding(0, dp(24), 0, 0);
         col.addView(version);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(col);
-        return scroll;
     }
 
     /** A section's title in small capitals. */

@@ -64,4 +64,13 @@
     <string name="qr_camera">相机</string>
     <string name="qr_picture">图片</string>
     <string name="qr_none">未找到二维码</string>
+    <string name="st_dead">没有服务器响应</string>
+    <string name="sec_mode">模式</string>
+    <string name="s_simple">简单模式</string>
+    <string name="s_simple_d">BLACKWALL 会从整个订阅中自动选择服务器，并且只使用能打开 YouTube、Instagram 和 Telegram 的服务器。服务器失效时自动切换到下一个。关闭后可自行选择服务器并设置应用。</string>
+    <string name="sec_subscription">订阅</string>
+    <string name="s_sub">订阅</string>
+    <string name="s_sub_d">点按以粘贴其他链接或密钥。</string>
+    <string name="s_ruapps">俄罗斯应用不走 VPN</string>
+    <string name="s_ruapps_d">银行、政务、电商等俄罗斯应用在 VPN 之外运行：它们看到的是普通网络和您的地址。应用自己的规则优先于此列表。</string>
 </resources>

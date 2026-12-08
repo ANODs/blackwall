@@ -61,6 +61,9 @@ pub const Server = struct {
     ping_state: enum { unknown, testing, ok, failed } = .unknown,
     /// this build can carry its protocol and transport (set by the app)
     carried: bool = true,
+    /// What the last real request through it showed (kept: the next start
+    /// begins with a server known to work).
+    check: Check = .{},
 
     pub fn isGroup(sv: *const Server) bool {
         return sv.members.len > 0;
@@ -84,6 +87,27 @@ pub const Server = struct {
         return if (knownCountry(sv.exit)) sv.exit else sv.country;
     }
 };
+
+/// What a real request through a server showed, and when.
+pub const Check = struct {
+    state: Verdict = .unknown,
+    /// when it was seen (unix seconds)
+    unix: i64 = 0,
+    /// milliseconds to get a megabyte through it (failover.Mark.cost);
+    /// 0 while only "it answers" is known
+    cost_ms: u32 = 0,
+
+    pub const Verdict = enum { unknown, ok, failed };
+};
+
+/// Countries where ChatGPT or Claude are closed: a server that exits there
+/// works, but opens less, so the automatic choice prefers the others.
+pub fn aiClosed(cc: [2]u8) bool {
+    for ([_]*const [2]u8{ "RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU" }) |x| {
+        if (std.mem.eql(u8, x, &cc)) return true;
+    }
+    return false;
+}
 
 /// Two capital letters: a country code, not "??".
 pub fn knownCountry(cc: [2]u8) bool {
@@ -210,6 +234,19 @@ pub const Settings = struct {
     ru_direct: bool = true,
     /// When the list was last fetched (0: the bundled copy is used).
     ru_list_unix: i64 = 0,
+    /// Applications of Russia (core/rulist.zig `apps`) are left out of the
+    /// VPN altogether where the system can do that (Android), unless they
+    /// have a rule of their own.
+    ru_apps: bool = true,
+    ru_apps_unix: i64 = 0,
+    /// The simple mode: no server is chosen by hand. The main route uses
+    /// the best server of the whole list, each taken into use only after a
+    /// real request went through it, and the rest of the list is its
+    /// reserve (`State.pool`). A phone starts so (`simple_met`).
+    simple: bool = false,
+    /// The phone put the simple mode on once, also over the configuration
+    /// of a version that had none; from then on its switch is the user's.
+    simple_met: bool = false,
     selected_server: ?u32 = null,
     /// The server "Fastest" resolved to by the latest latency probes, so the
     /// background service (which never probes) uses the one the window shows.
@@ -367,8 +404,86 @@ pub const State = struct {
         return best;
     }
 
+    /// The simple mode's order of the whole list, best first, as server
+    /// ids; at most `out.len` of them. The server in use stays first while
+    /// nothing was seen against it (a connection must not hop because a
+    /// measurement moved); then the servers a real request went through,
+    /// cheapest first, those that exit where less opens after the others;
+    /// then the ones nobody asked yet, fastest to connect first; last the
+    /// ones that failed, the longest ago first, so that a round over a dead
+    /// list reaches every server before any is asked twice.
+    pub fn pool(s: *const State, out: []u32) []u32 {
+        var n: usize = 0;
+        const first: u32 = if (s.settings.auto_server) |id| blk: {
+            const sv = s.serverConst(id) orelse break :blk 0;
+            if (!usable(sv) or sv.check.state == .failed) break :blk 0;
+            break :blk id;
+        } else 0;
+        if (first != 0 and n < out.len) {
+            out[n] = first;
+            n += 1;
+        }
+        while (n < out.len) {
+            var best: ?*const Server = null;
+            for (s.servers.items) |*sv| {
+                if (!usable(sv) or std.mem.indexOfScalar(u32, out[0..n], sv.id) != null) continue;
+                if (best == null or poolBefore(sv, best.?)) best = sv;
+            }
+            out[n] = (best orelse break).id;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    fn usable(sv: *const Server) bool {
+        return sv.available and sv.carried and sv.link.len > 0;
+    }
+
+    fn poolBefore(a: *const Server, b: *const Server) bool {
+        const rank = struct {
+            fn of(sv: *const Server) u8 {
+                return switch (sv.check.state) {
+                    .ok => if (aiClosed(sv.exit)) 1 else 0,
+                    .unknown => if (sv.ping_ms != null) 2 else 3,
+                    .failed => 4,
+                };
+            }
+        }.of;
+        const ra = rank(a);
+        const rb = rank(b);
+        if (ra != rb) return ra < rb;
+        return switch (ra) {
+            // "it answers" without a measurement comes after the measured
+            0, 1 => (a.check.cost_ms != 0 and (b.check.cost_ms == 0 or a.check.cost_ms < b.check.cost_ms)),
+            2 => a.ping_ms.? < b.ping_ms.?,
+            4 => a.check.unix < b.check.unix,
+            else => false,
+        };
+    }
+
+    fn serverConst(s: *const State, id: u32) ?*const Server {
+        for (s.servers.items) |*sv| if (sv.id == id) return sv;
+        return null;
+    }
+
+    /// What a real request through server `id` showed. True when that is
+    /// news worth saving (the verdict changed, or its cost did).
+    pub fn recordCheck(s: *State, id: u32, state: Check.Verdict, cost_ms: u32, now_unix: i64) bool {
+        const sv = s.serverById(id) orelse return false;
+        if (state == .unknown) return false;
+        const cost = if (state == .ok and cost_ms == 0) sv.check.cost_ms else cost_ms;
+        const news = sv.check.state != state or sv.check.cost_ms != cost;
+        sv.check = .{ .state = state, .unix = now_unix, .cost_ms = if (state == .ok) cost else 0 };
+        return news;
+    }
+
     /// The server the default route currently resolves to.
     pub fn currentServer(s: *State) ?*Server {
+        if (s.settings.simple) {
+            var one: [1]u32 = undefined;
+            const ids = s.pool(&one);
+            return if (ids.len > 0) s.serverById(ids[0]) else null;
+        }
         if (s.settings.selected_server) |id| {
             // a server this build cannot carry is no choice at all; one
             // that left its subscription stays until Disconnect (see
@@ -510,7 +625,10 @@ pub const State = struct {
                 nm.exit = old.exit;
             };
             // another address may well exit elsewhere
-            if (!std.mem.eql(u8, sv.host, n.host)) sv.exit = "??".*;
+            if (!std.mem.eql(u8, sv.host, n.host)) {
+                sv.exit = "??".*;
+                sv.check = .{};
+            }
             s.gpa.free(sv.link);
             s.gpa.free(sv.host);
             s.freeMembers(sv.members);

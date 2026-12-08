@@ -70,7 +70,14 @@ pub fn build(gpa: std.mem.Allocator, state: *const model.State, ru: []const u8) 
     // servers, fastest first. Then the starred servers in list order (a
     // starred group with all its servers), when the reserve is on.
     var main: std.ArrayList(u16) = .empty;
-    if (currentId(state, ids.items)) |cur| {
+    // The simple mode: nobody chose a server, so the group is the best of
+    // the whole list (`State.pool`), and whoever runs the tunnel brings the
+    // next ones when none of these works.
+    const pool = state.settings.simple and !standby;
+    if (pool) {
+        var buf: [core.failover.max_members]u32 = undefined;
+        for (state.pool(&buf)) |id| try appendServer(a, &main, ids.items, pings.items, id);
+    } else if (currentId(state, ids.items)) |cur| {
         try appendServer(a, &main, ids.items, pings.items, cur);
         if (state.settings.failover) for (state.servers.items) |sv| {
             if (sv.favorite and sv.id != cur) try appendServer(a, &main, ids.items, pings.items, sv.id);
@@ -94,7 +101,7 @@ pub fn build(gpa: std.mem.Allocator, state: *const model.State, ru: []const u8) 
         .default => if (has_main) .main else .block,
         else => |r| choiceOf(r, ids.items, pings.items, has_main),
     };
-    var cfg: tunnel.Config = .{ .default = default, .rules = rules.items, .domains = domains.items, .outbounds = obs.items, .main = main.items, .check_exit = state.settings.check_exit };
+    var cfg: tunnel.Config = .{ .default = default, .rules = rules.items, .domains = domains.items, .outbounds = obs.items, .main = main.items, .check_exit = state.settings.check_exit or pool, .pool = pool };
     // the Russian list: what would go through a server goes direct (in
     // standby nothing does, and the held applications stay held)
     if (state.settings.ru_direct and !standby) {
@@ -402,4 +409,73 @@ test "routes: the Russian list while connected and switched on, never in standby
         defer b.deinit();
         try std.testing.expectEqual(0, b.cfg.direct_names.len);
     }
+}
+
+test "routes: the simple mode's group is the best of the whole list, whatever was chosen or starred" {
+    const gpa = std.testing.allocator;
+    var s: model.State = .init(gpa);
+    defer s.deinit();
+    try testServers(&s, &.{ "a.example", "b.example", "c.example", "d.example", "e.example", "f.example" });
+    const sv = s.servers.items;
+    s.settings.simple = true;
+    s.settings.selected_server = sv[0].id; // a choice made in the full mode: kept, not used
+    s.settings.check_exit = false;
+    sv[0].favorite = true;
+    sv[0].check = .{ .state = .failed, .unix = 200 };
+    sv[1].ping_ms = 80; // never asked: by connection time
+    sv[2].check = .{ .state = .ok, .unix = 100, .cost_ms = 900 };
+    sv[3].check = .{ .state = .ok, .unix = 100, .cost_ms = 300 };
+    sv[4].check = .{ .state = .failed, .unix = 50 }; // failed longer ago: asked again first
+    sv[5].check = .{ .state = .ok, .unix = 100, .cost_ms = 100 };
+    sv[5].exit = "RU".*; // works, opens less: after the other working ones
+    {
+        var b = try build(gpa, &s, "");
+        defer b.deinit();
+        try std.testing.expectEqualSlices(u16, &.{ 3, 2, 5, 1, 4, 0 }, b.cfg.main);
+        try std.testing.expect(b.cfg.pool and b.cfg.check_exit);
+        try std.testing.expectEqual(tunnel.Choice.main, b.cfg.default);
+        try std.testing.expectEqual(sv[3].id, s.currentServer().?.id);
+    }
+    // the server in use stays first while nothing was seen against it
+    s.settings.auto_server = sv[1].id;
+    {
+        var b = try build(gpa, &s, "");
+        defer b.deinit();
+        try std.testing.expectEqualSlices(u16, &.{ 1, 3, 2, 5, 4, 0 }, b.cfg.main);
+    }
+    sv[1].check = .{ .state = .failed, .unix = 300 };
+    {
+        var b = try build(gpa, &s, "");
+        defer b.deinit();
+        try std.testing.expectEqualSlices(u16, &.{ 3, 2, 5, 4, 0, 1 }, b.cfg.main);
+    }
+    // the full mode again: the choice and its starred reserve, as before
+    s.settings.simple = false;
+    var b = try build(gpa, &s, "");
+    defer b.deinit();
+    try std.testing.expectEqualSlices(u16, &.{0}, b.cfg.main);
+    try std.testing.expect(!b.cfg.pool and !b.cfg.check_exit);
+}
+
+test "routes: a list longer than the group gives its best servers, and the next ones once those failed" {
+    const gpa = std.testing.allocator;
+    var s: model.State = .init(gpa);
+    defer s.deinit();
+    var names: [15][]const u8 = undefined;
+    var bufs: [15][16]u8 = undefined;
+    for (&names, &bufs, 0..) |*n, *buf, i| n.* = try std.fmt.bufPrint(buf, "s{d}.example", .{i});
+    try testServers(&s, &names);
+    s.settings.simple = true;
+    for (s.servers.items, 0..) |*sv, i| sv.ping_ms = @intCast(100 - i); // the last connects fastest
+    {
+        var b = try build(gpa, &s, "");
+        defer b.deinit();
+        try std.testing.expectEqual(core.failover.max_members, b.cfg.main.len);
+        try std.testing.expectEqualSlices(u16, &.{ 14, 13, 12 }, b.cfg.main[0..3]);
+    }
+    // none of the eleven carried traffic: the four left come first now
+    for (s.servers.items[4..]) |*sv| _ = s.recordCheck(sv.id, .failed, 0, 1000);
+    var b = try build(gpa, &s, "");
+    defer b.deinit();
+    try std.testing.expectEqualSlices(u16, &.{ 3, 2, 1, 0 }, b.cfg.main[0..4]);
 }

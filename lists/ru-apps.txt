@@ -1,0 +1,36 @@
+# BLACKWALL: applications of Russia that stay out of the VPN altogether.
+# They see the ordinary network and the home address, and never the VPN.
+# One package a line; a line ending in a dot covers every package that
+# starts with it; a line starting with "!" is an exception to those (the
+# browsers: they open any site, and the sites of Russia go direct in them
+# by lists/ru-direct.txt). Picked by hand.
+
+# everything published under the Russian zone
+ru.
+
+# Yandex, VK, Mail.ru
+com.yandex.
+com.vk.
+com.vkontakte.
+com.uma.musicvk
+
+# banks
+com.idamob.tinkoff.android
+
+# shops and services
+com.wildberries.ru
+com.avito.android
+com.allgoritm.youla
+com.lamoda.lite
+com.octopod.russianpost.client.android
+
+# video
+gpm.tnt_premier
+com.ctcmediagroup.videomore
+
+# browsers stay in the VPN
+!com.yandex.browser
+!com.yandex.browser.
+!ru.yandex.searchplugin
+!com.yandex.searchapp
+!ru.mail.browser

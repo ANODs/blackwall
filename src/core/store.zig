@@ -23,6 +23,10 @@ const ServerDto = struct {
     available: bool = true,
     link: []const u8 = "",
     members: []const MemberDto = &.{},
+    /// the last real request through it: what it showed, when, at what cost
+    check: model.Check.Verdict = .unknown,
+    checked: i64 = 0,
+    cost_ms: u32 = 0,
 };
 
 const MemberDto = struct {
@@ -102,6 +106,9 @@ pub fn serialize(gpa: std.mem.Allocator, s: *const model.State) ![]u8 {
                 for (sv.members, ms) |*m, *d| d.* = .{ .link = m.link, .host = m.host, .port = m.port, .exit = &m.exit };
                 break :blk ms;
             },
+            .check = sv.check.state,
+            .checked = sv.check.unix,
+            .cost_ms = sv.check.cost_ms,
         });
         for (s.apps.items) |app| {
             if (app.route == .default) continue;
@@ -161,6 +168,7 @@ pub fn deserialize(gpa: std.mem.Allocator, s: *model.State, bytes: []const u8) !
             .members = members.items,
         });
         sv.exit = code(d.exit);
+        sv.check = .{ .state = d.check, .unix = d.checked, .cost_ms = d.cost_ms };
         for (sv.members, d.members) |*m, dm| m.exit = code(dm.exit);
         sv.id = d.id;
         sv.favorite = d.favorite;

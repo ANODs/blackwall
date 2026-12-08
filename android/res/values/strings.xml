@@ -64,4 +64,13 @@
     <string name="qr_camera">Camera</string>
     <string name="qr_picture">Picture</string>
     <string name="qr_none">No QR code found</string>
+    <string name="st_dead">No server answers</string>
+    <string name="sec_mode">MODE</string>
+    <string name="s_simple">Simple mode</string>
+    <string name="s_simple_d">BLACKWALL picks the server itself from the whole subscription and uses only one that YouTube, Instagram and Telegram open through. When it stops working, the next one takes over. Switch off to choose servers and set up applications yourself.</string>
+    <string name="sec_subscription">SUBSCRIPTION</string>
+    <string name="s_sub">Subscription</string>
+    <string name="s_sub_d">Tap to paste another link or keys.</string>
+    <string name="s_ruapps">Russian apps outside the VPN</string>
+    <string name="s_ruapps_d">Banks, Gosuslugi, marketplaces and other Russian applications work outside the VPN: they see the ordinary network and your address. An application\'s own rule comes before the list.</string>
 </resources>

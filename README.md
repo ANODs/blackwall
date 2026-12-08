@@ -75,6 +75,12 @@ release is a single file of 3 to 14 MB.
   [lists/extra.txt](lists/extra.txt), rebuilt weekly by CI; the app fetches it once a day
   and carries a copy of its own. The same names (and `geoip:ru`) are refused on a server
   with [lists/ru-block.xray.json](lists/ru-block.xray.json), merged into its Xray config.
+- On Android, a simple mode that the app starts in: paste a subscription and
+  switch on. The server is picked from the whole list and used only after a real request
+  went through it (and YouTube, Instagram and Telegram answered through it); when it
+  stops working the next one takes over. And Russian applications
+  ([lists/ru-apps.txt](lists/ru-apps.txt): banks, Gosuslugi, marketplaces) stay out of
+  the VPN altogether. See [docs/android.md](docs/android.md).
 - Routing profiles: the default route, that switch and every rule by application and site
   exported to the clipboard as JSON, imported from it, or reset to the default.
 - Live traffic per application, and a history graph.

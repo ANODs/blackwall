@@ -98,6 +98,69 @@ pub const Set = struct {
     }
 };
 
+// ---------------------------------------------------------------- applications
+
+/// The applications of Russia that stay out of the VPN (Settings "Russian
+/// apps outside the VPN"): lists/ru-apps.txt, bundled and fetched like the
+/// sites' list. A line is a package; one ending in a dot covers every
+/// package starting with it; one starting with "!" is an exception.
+pub const apps_bundled: []const u8 = @embedFile("ru_apps");
+pub const apps_file = "ru-apps.txt";
+pub const apps_url = "https://raw.githubusercontent.com/ANODs/blackwall/main/lists/ru-apps.txt";
+
+/// Whether `text` is such a list.
+pub fn appsValid(text: []const u8) bool {
+    if (!std.mem.startsWith(u8, text, magic) or text.len > max_bytes) return false;
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len > 0 and line[0] != '#') n += 1;
+    }
+    return n >= 5;
+}
+
+/// The applications' list to use, as `load`. Caller frees.
+pub fn loadApps(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
+    if (dir.len > 0) {
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return gpa.dupe(u8, apps_bundled);
+        defer d.close(io);
+        if (d.readFileAlloc(io, apps_file, gpa, .limited(max_bytes))) |text| {
+            if (appsValid(text)) return text;
+            gpa.free(text);
+        } else |_| {}
+    }
+    return gpa.dupe(u8, apps_bundled);
+}
+
+/// Whether the list `text` names the package `id` (and no exception does).
+pub fn appListed(text: []const u8, id: []const u8) bool {
+    if (id.len == 0) return false;
+    var listed = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        var line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const except = line[0] == '!';
+        if (except) line = line[1..];
+        if (line.len == 0) continue;
+        const hit = if (line[line.len - 1] == '.') std.mem.startsWith(u8, id, line) else std.mem.eql(u8, id, line);
+        if (!hit) continue;
+        if (except) return false;
+        listed = true;
+    }
+    return listed;
+}
+
+test "rulist: the applications' list names the Russian ones and leaves the browsers in" {
+    try std.testing.expect(appsValid(apps_bundled));
+    for ([_][]const u8{ "ru.sberbankmobile", "ru.ozon.app.android", "com.wildberries.ru", "com.yandex.lavka", "ru.oneme.app", "com.vkontakte.android", "com.idamob.tinkoff.android" }) |id|
+        try std.testing.expect(appListed(apps_bundled, id));
+    for ([_][]const u8{ "com.yandex.browser", "com.yandex.browser.lite", "ru.yandex.searchplugin", "org.telegram.messenger", "com.android.chrome", "rumble.app", "com.yandexx", "" }) |id|
+        try std.testing.expect(!appListed(apps_bundled, id));
+    try std.testing.expect(!appsValid("<html>404</html>"));
+}
+
 test "rulist: the bundled list is good and covers what it should" {
     try std.testing.expect(valid(bundled));
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

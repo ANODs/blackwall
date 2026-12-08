@@ -64,4 +64,13 @@
     <string name="qr_camera">Камера</string>
     <string name="qr_picture">Картинка</string>
     <string name="qr_none">QR-код не найден</string>
+    <string name="st_dead">Ни один сервер не отвечает</string>
+    <string name="sec_mode">РЕЖИМ</string>
+    <string name="s_simple">Простой режим</string>
+    <string name="s_simple_d">BLACKWALL сам выбирает сервер из всей подписки и берёт только тот, через который открываются YouTube, Instagram и Telegram. Если сервер перестал работать, включается следующий. Выключите, чтобы выбирать серверы и настраивать приложения самому.</string>
+    <string name="sec_subscription">ПОДПИСКА</string>
+    <string name="s_sub">Подписка</string>
+    <string name="s_sub_d">Нажмите, чтобы вставить другую ссылку или ключи.</string>
+    <string name="s_ruapps">Приложения России мимо VPN</string>
+    <string name="s_ruapps_d">Банки, Госуслуги, маркетплейсы и другие российские приложения работают вне VPN: видят обычную сеть и ваш адрес. Своё правило приложения важнее списка.</string>
 </resources>

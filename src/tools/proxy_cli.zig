@@ -5,6 +5,9 @@
 //!                                         country the server exits in,
 //!                                         and the reserve's measurement
 //!                                         (response time, download speed)
+//!          blackwall-proxy pool <link>    what the simple mode's check
+//!                                         says: a real request, the sites
+//!                                         that must open, the exit
 //!          blackwall-proxy udp <link> <ip:port>   one datagram through the
 //!                                         server and its answer (port 53:
 //!                                         a DNS query for example.com)
@@ -55,6 +58,18 @@ pub fn main(init: std.process.Init) !void {
             .ok => std.debug.print("measured: answers in {d} ms, {d} KB/s, a megabyte in {d} ms\n", .{ r.mark.reply_ms, r.mark.speed / 1024, r.mark.cost() }),
             else => std.debug.print("measured: no answer\n", .{}),
         }
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "pool")) {
+        if (args.len < 3) return;
+        const sv = try core.sublink.parseLink(init.arena.allocator(), args[2]);
+        const ob = try core.proxy.outboundFromLink(args[2], sv.host, sv.port);
+        const t0 = std.Io.Clock.awake.now(init.io).toMilliseconds();
+        const r = core.failover.checkPool(init.io, dialer, &ob);
+        const ms = std.Io.Clock.awake.now(init.io).toMilliseconds() - t0;
+        std.debug.print("{s} in {d} ms", .{ if (r.carries) "taken" else "refused", ms });
+        if (core.failover.known(r.exit)) std.debug.print(", exits in {s}", .{&r.exit});
+        std.debug.print("\n", .{});
         return;
     }
     if (std.mem.eql(u8, args[1], "udp")) {

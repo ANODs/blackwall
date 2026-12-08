@@ -78,6 +78,9 @@ pub const Config = struct {
     /// ask, through the server in use, where it exits to the internet
     /// (failover.zig); `mainExit` tells
     check_exit: bool = false,
+    /// `main` is the best of the whole list, picked by who built this, not
+    /// a server the user chose with a reserve (failover.zig `pool`)
+    pool: bool = false,
     /// IPv6 "block": flows to IPv6 addresses are refused here, whatever the
     /// route (names never resolve to one: AAAA is answered empty)
     block_ipv6: bool = false,
@@ -221,6 +224,7 @@ pub const Tunnel = struct {
         defer t.cfg_mutex.unlock(t.io);
         // the group copies what it keeps, so the old arena can go
         t.group.check_exit = copy.check_exit;
+        t.group.pool = copy.pool;
         t.group.set(members[0..n]);
         t.cfg_arena.deinit();
         t.cfg_arena = arena;
@@ -238,6 +242,30 @@ pub const Tunnel = struct {
     /// it showed its exit in ("??" while not known).
     pub fn mainExit(t: *Tunnel) failover.Group.InUse {
         return t.group.inUse();
+    }
+
+    /// A real request went through the server in use.
+    pub fn mainVerified(t: *Tunnel) bool {
+        return t.group.verified();
+    }
+
+    /// What the checks found about each entry of the configuration's `main`
+    /// list so far; `stamp` moves when any of it changed, `exhausted` each
+    /// time no entry was found to carry traffic.
+    pub const MainChecks = struct {
+        marks: [failover.max_members]failover.Mark = undefined,
+        len: usize = 0,
+        stamp: u32 = 0,
+        exhausted: u32 = 0,
+    };
+
+    pub fn mainChecks(t: *Tunnel) MainChecks {
+        var checks: MainChecks = .{
+            .stamp = t.group.stamp.load(.monotonic),
+            .exhausted = t.group.exhausted.load(.monotonic),
+        };
+        checks.len = t.group.snapshot(&checks.marks);
+        return checks;
     }
 
     /// How often the group's server changed since the tunnel started.

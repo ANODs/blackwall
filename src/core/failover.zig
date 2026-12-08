@@ -38,6 +38,15 @@
 //! country the server's exit to the internet is. So does one request made
 //! when a server starts being used (`check_exit`): providers often name a
 //! server after another country than the one it exits in.
+//!
+//! A pool (`Group.pool`, the simple mode) is a group nobody chose by hand:
+//! the best of a whole list, picked by who builds the routes. There a
+//! server must do more to count as working: it must not exit in Russia
+//! (nothing that is closed there opens through it), and the sites people
+//! use a VPN for must answer through it too (`sites`). When no member of
+//! the pool works, `exhausted` says so, and the builder brings the next
+//! ones of the list. What every check found is kept in the marks
+//! (`snapshot`) for the builder to remember between runs.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -127,6 +136,15 @@ pub const Group = struct {
     /// the recovery it starts does not ask that server once more
     dead: std.atomic.Value(bool) = .init(false),
 
+    /// The members are the best of a whole list, not a choice of the
+    /// user's (see the top of the file).
+    pool: bool = false,
+    /// recoveries that found no member carrying traffic (not those that
+    /// found the network down)
+    exhausted: std.atomic.Value(u32) = .init(0),
+    /// moves whenever a mark or an exit changed
+    stamp: std.atomic.Value(u32) = .init(0),
+
     /// called after the member in use changed
     on_switch: ?Hook = null,
     /// the checks, replaceable in tests
@@ -147,6 +165,11 @@ pub const Group = struct {
     const waits_s = [_]u16{ 20, 40, 80, 160, 300 };
     const measure_first_ms = 30_000;
     const measure_every_ms = 30 * 60_000;
+    /// A pool is measured sparingly: a megabyte through each of its best
+    /// few, every couple of hours, is all a phone on mobile data should pay
+    /// for an order it rarely needs.
+    const pool_measure_every_ms = 2 * 3600_000;
+    const pool_measured = 3;
     /// a check of the exit that got no country is made again this much
     /// later, twice at most
     const exit_retry_ms = 60_000;
@@ -254,6 +277,22 @@ pub const Group = struct {
         return .{ .index = g.active, .exit = if (g.len > 0) g.exits[g.active] else unknown };
     }
 
+    /// A real request went through the member in use.
+    pub fn verified(g: *Group) bool {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        return g.len > 0 and g.marks[g.active].state == .ok;
+    }
+
+    /// What the checks found about every member so far; returns how many
+    /// members there are.
+    pub fn snapshot(g: *Group, out: *[max_members]Mark) usize {
+        g.mutex.lockUncancelable(g.io);
+        defer g.mutex.unlock(g.io);
+        out.* = g.marks;
+        return g.len;
+    }
+
     /// A flow through the group's server ended.
     pub fn report(g: *Group, what: Outcome) void {
         const add: u32 = switch (what) {
@@ -325,10 +364,16 @@ pub const Group = struct {
         th.detach();
     }
 
-    /// One measuring pass: every member but the one in use, one at a time.
+    /// One measuring pass: every member but the one in use (of a pool: the
+    /// few that would be tried first), one at a time.
     fn measureAll(g: *Group) void {
-        var i: usize = 0;
-        while (!g.stopping.load(.acquire)) : (i += 1) {
+        var todo_buf: [max_members]usize = undefined;
+        var todo = g.ranking(&todo_buf);
+        if (g.pool and todo.len > pool_measured) todo = todo[0..pool_measured];
+        // in the list's own order, as the log reads
+        std.sort.insertion(usize, todo, {}, std.sort.asc(usize));
+        for (todo) |i| {
+            if (g.stopping.load(.acquire)) break;
             g.mutex.lockUncancelable(g.io);
             const more = i < g.len;
             const skip = more and i == g.active;
@@ -347,11 +392,13 @@ pub const Group = struct {
             // the list may have changed meanwhile
             if (i < g.len and same(&g.members[i].get(), &ob)) g.marks[i] = m;
             g.mutex.unlock(g.io);
+            _ = g.stamp.fetchAdd(1, .monotonic);
         }
         g.mutex.lockUncancelable(g.io);
         const n = g.len;
         g.mutex.unlock(g.io);
-        g.measure_ms.store(if (n < 2) 0 else g.nowMs() + measure_every_ms, .monotonic);
+        const every: i64 = if (g.pool) pool_measure_every_ms else measure_every_ms;
+        g.measure_ms.store(if (n < 2) 0 else g.nowMs() + every, .monotonic);
         var buf: [max_members]usize = undefined;
         const order = g.ranking(&buf);
         if (order.len > 0) log.info("reserve order: {any}", .{order});
@@ -382,11 +429,12 @@ pub const Group = struct {
     fn checkExit(g: *Group) void {
         g.exit_ms.store(0, .monotonic);
         const i = g.activeIndex();
+        if (g.pool and !g.verified()) return g.firstCheck(i);
         const m = g.member(i) orelse return;
         const ob = m.get();
-        const r = g.probe(g, &ob);
-        if (g.learn(i, &ob, r)) return;
+        const r = g.judge(&ob);
         if (g.stopping.load(.acquire)) return;
+        if (g.learn(i, &ob, r) and r.carries) return;
         // The request did not get through at all: the server just taken
         // into use carries nothing (a provider that cuts it, say). The
         // recovery starts now (`start` sees the score when this returns),
@@ -400,13 +448,27 @@ pub const Group = struct {
             g.exit_ms.store(g.nowMs() + exit_retry_ms, .monotonic);
     }
 
-    /// A request through member `i` (when it is still `ob`) showed where it
-    /// exits. True when it said.
+    /// A real request through `ob`, judged as this group judges: a pool
+    /// has no use for a server that exits in Russia.
+    fn judge(g: *Group, ob: *const proxy.Outbound) Probe {
+        var r = g.probe(g, ob);
+        if (g.pool and r.carries and std.mem.eql(u8, &r.exit, "RU")) {
+            log.info("{s} exits in Russia: not for the pool", .{name(ob)});
+            r.carries = false;
+        }
+        return r;
+    }
+
+    /// A request through member `i` (when it is still `ob`) was made: what
+    /// it showed is kept. True when it said where the member exits.
     fn learn(g: *Group, i: usize, ob: *const proxy.Outbound, r: Probe) bool {
-        if (!known(r.exit)) return false;
         g.mutex.lockUncancelable(g.io);
         defer g.mutex.unlock(g.io);
         if (i >= g.len or !same(&g.members[i].get(), ob)) return false;
+        defer _ = g.stamp.fetchAdd(1, .monotonic);
+        // what a measuring pass found about a server that still works stays
+        if (!r.carries) g.marks[i] = .{ .state = .failed } else if (g.marks[i].state != .ok) g.marks[i] = .{ .state = .ok };
+        if (!known(r.exit)) return false;
         g.exits[i] = r.exit;
         return true;
     }
@@ -436,15 +498,15 @@ pub const Group = struct {
         const cur_ob = cur.get();
         if (!g.dead.swap(false, .acq_rel)) {
             if (cur_ob.host()) |h| if (g.dialer.resolver) |r| r.forget(h);
-            const again = g.probe(g, &cur_ob);
+            const again = g.judge(&cur_ob);
+            if (g.stopping.load(.acquire)) return;
+            _ = g.learn(active, &cur_ob, again);
             if (again.carries) {
-                _ = g.learn(active, &cur_ob, again);
                 log.info("{s} answers again after a fresh connection", .{name(&cur_ob)});
                 g.rounds = 0;
                 g.next_ms.store(g.nowMs() + settle_ms, .monotonic);
                 return;
             }
-            if (g.stopping.load(.acquire)) return;
         }
         log.warn("{s} does not carry traffic", .{name(&cur_ob)});
 
@@ -472,8 +534,10 @@ pub const Group = struct {
             if (k == 0) break;
             if (g.probeSome(batch[0..k])) return;
         }
+        if (g.stopping.load(.acquire)) return;
         if (n > 1) log.warn("no reserve server carries traffic either", .{});
         g.wait();
+        _ = g.exhausted.fetchAdd(1, .monotonic);
     }
 
     /// The reserve is in use: is the main server back?
@@ -485,11 +549,10 @@ pub const Group = struct {
         const main = g.member(0) orelse return;
         const ob = main.get();
         if (ob.host()) |h| if (g.dialer.resolver) |r| r.forget(h);
-        const r = g.probe(g, &ob);
-        if (r.carries) {
-            _ = g.learn(0, &ob, r);
-            return g.switchTo(0, &ob);
-        }
+        const r = g.judge(&ob);
+        if (g.stopping.load(.acquire)) return;
+        _ = g.learn(0, &ob, r);
+        if (r.carries) return g.switchTo(0, &ob);
         g.back_ms.store(g.nowMs() + back_every_ms, .monotonic);
     }
 
@@ -518,7 +581,9 @@ pub const Group = struct {
     /// Ask the candidates `order` (best first) all at once and take into
     /// use the best one that carries traffic, as soon as every better one
     /// has said no: a provider that cuts servers makes each dead one cost
-    /// a full wait, and one after another that is the user's minute.
+    /// a full wait, and one after another that is the user's minute. In a
+    /// pool the first one that answers is taken: its order is a guess, and
+    /// a dead server ahead must not cost the whole wait.
     fn probeSome(g: *Group, order: []const usize) bool {
         const Job = struct {
             g: *Group,
@@ -528,7 +593,7 @@ pub const Group = struct {
             res: Probe = .{},
             done: std.atomic.Value(bool) = .init(false),
             fn run(j: *@This()) void {
-                j.res = j.g.probe(j.g, &j.ob);
+                j.res = j.g.judge(&j.ob);
                 j.done.store(true, .release);
             }
         };
@@ -545,24 +610,55 @@ pub const Group = struct {
             };
         }
         defer for (threads[0..order.len]) |t| if (t) |th| th.join();
-        var k: usize = 0;
-        while (k < order.len) {
-            if (!live[k]) {
-                k += 1;
-                continue;
-            }
-            if (!jobs[k].done.load(.acquire)) {
-                g.io.sleep(.fromMilliseconds(20), .awake) catch {};
-                continue;
-            }
-            if (jobs[k].res.carries) {
+        var left: usize = 0;
+        for (live[0..order.len]) |l| left += @intFromBool(l);
+        while (left > 0) {
+            var moved = false;
+            for (0..order.len) |k| {
+                if (!live[k]) continue;
+                if (!jobs[k].done.load(.acquire)) {
+                    // by the order: nobody after an open question is looked at
+                    if (g.pool) continue else break;
+                }
+                if (g.stopping.load(.acquire)) return false;
+                live[k] = false;
+                left -= 1;
+                moved = true;
                 _ = g.learn(order[k], &jobs[k].ob, jobs[k].res);
-                g.switchTo(order[k], &jobs[k].ob);
+                if (!jobs[k].res.carries) continue;
+                // the one in use that answered (a first check) stays as it is
+                if (order[k] != g.activeIndex()) g.switchTo(order[k], &jobs[k].ob);
                 return true;
             }
-            k += 1;
+            if (!moved) g.io.sleep(.fromMilliseconds(20), .awake) catch {};
         }
         return false;
+    }
+
+    /// A pool's server just taken into use, with nothing known about it:
+    /// it and the next best are asked at once, and whoever answers first
+    /// is the one to use.
+    fn firstCheck(g: *Group, active: usize) void {
+        var order: [abreast]usize = undefined;
+        order[0] = active;
+        var k: usize = 1;
+        var buf: [max_members]usize = undefined;
+        for (g.ranking(&buf)) |i| {
+            if (k == abreast) break;
+            order[k] = i;
+            k += 1;
+        }
+        if (g.probeSome(order[0..k])) {
+            g.rounds = 0;
+            // it answered without saying where it exits: asked again later
+            if (!known(g.inUse().exit) and g.exit_tries.fetchAdd(1, .monotonic) < exit_retries)
+                g.exit_ms.store(g.nowMs() + exit_retry_ms, .monotonic);
+            return;
+        }
+        if (g.stopping.load(.acquire)) return;
+        // none of them: the recovery goes through the rest
+        g.dead.store(true, .release);
+        g.score.store(threshold, .monotonic);
     }
 
     fn wait(g: *Group) void {
@@ -661,6 +757,14 @@ pub fn check(io: Io, dialer: proxy.Dialer, ob: *const proxy.Outbound) struct { p
     return .{ .ping_ms = realPing(&g, ob), .carries = r.carries, .exit = r.exit, .mark = realMeasure(&g, ob) };
 }
 
+/// What a pool's check says about one server (the simple mode's test):
+/// whether it would be taken, and where it exits. The log names a site that
+/// did not answer.
+pub fn checkPool(io: Io, dialer: proxy.Dialer, ob: *const proxy.Outbound) Probe {
+    var g: Group = .{ .io = io, .dialer = dialer, .pool = true };
+    return g.judge(ob);
+}
+
 const ping_timeout_ms = 2500;
 /// A server that carries traffic answers within a second or two; one a
 /// provider cuts never does, and this is how long the user waits for it.
@@ -701,7 +805,61 @@ fn realProbe(g: *Group, ob: *const proxy.Outbound) Probe {
     if (f.reply_ms == null) return .{};
     var r = parseTrace(text[0..f.kept]);
     r.carries = true;
+    // a pool's server must open what a VPN is switched on for, too; one
+    // that exits in Russia is refused anyway (`judge`)
+    if (g.pool and !std.mem.eql(u8, &r.exit, "RU") and !sitesAnswer(g, ob)) r.carries = false;
     return r;
+}
+
+/// What people switch a VPN on for. A server of a pool counts as working
+/// only when each of these answers through it: any HTTP answer will do (a
+/// redirect to HTTPS is one), it shows that the site's network is reached
+/// from where the server exits. Plain HTTP, as the trace page: nothing
+/// about the user goes with it.
+const sites = [_]struct { host: []const u8, path: []const u8 }{
+    .{ .host = "www.youtube.com", .path = "/generate_204" },
+    .{ .host = "www.instagram.com", .path = "/" },
+    .{ .host = "telegram.org", .path = "/" },
+};
+const site_wait_ms = 4000;
+
+/// Whether every one of `sites` answers through the server: asked all at
+/// once, so a server that works costs one wait, not three.
+fn sitesAnswer(g: *Group, ob: *const proxy.Outbound) bool {
+    const Job = struct {
+        g: *Group,
+        ob: *const proxy.Outbound,
+        ok: bool = false,
+        fn run(j: *@This(), comptime k: usize) void {
+            const request = "GET " ++ sites[k].path ++ " HTTP/1.1\r\nHost: " ++ sites[k].host ++ "\r\nConnection: close\r\n\r\n";
+            j.ok = fetch(j.g, j.ob, sites[k].host, request, 0, site_wait_ms, &.{}, null).reply_ms != null;
+        }
+    };
+    var jobs: [sites.len]Job = @splat(.{ .g = g, .ob = ob });
+    var threads: [sites.len]?std.Thread = @splat(null);
+    inline for (0..sites.len) |k| {
+        const f = struct {
+            fn f(j: *Job) void {
+                j.run(k);
+            }
+        }.f;
+        // the last one on this thread
+        if (k + 1 == sites.len) f(&jobs[k]) else {
+            threads[k] = std.Thread.spawn(.{ .stack_size = sys.stackSize(256 * 1024) }, f, .{&jobs[k]}) catch blk: {
+                f(&jobs[k]);
+                break :blk null;
+            };
+        }
+    }
+    for (threads) |t| if (t) |th| th.join();
+    var all = true;
+    inline for (jobs, sites) |j, site| {
+        if (!j.ok) {
+            log.info("{s}: {s} does not answer through it", .{ name(ob), site.host });
+            all = false;
+        }
+    }
+    return all;
 }
 
 /// The trace page said where the exit is: nothing more to wait for.
@@ -1103,6 +1261,99 @@ test "a check that found the server dead is not repeated by the recovery it star
     try testing.expectEqual(1, g.activeIndex());
     // a once (the check), b once
     try testing.expectEqual(2, Fake.probes.load(.monotonic));
+}
+
+test "a pool refuses a server that exits in Russia, keeps what every check found, and says when none works" {
+    var g = Fake.group();
+    g.pool = true;
+    g.check_exit = true;
+    Fake.alive = .{ true, true, false, false };
+    Fake.accepts = .{ 3, 5, 9, null };
+    Fake.exits = .{ "RU".*, "NL".*, unknown, unknown };
+    g.set(&.{ Fake.server("a.example"), Fake.server("b.example"), Fake.server("c.example"), Fake.server("d.example") });
+    while (Fake.switched.load(.monotonic) == 0) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    Fake.settle(&g);
+    // a answers, but from Russia: b takes over, and is known to work
+    try testing.expectEqual(1, g.activeIndex());
+    try testing.expect(g.verified());
+    try testing.expectEqual(0, g.exhausted.load(.monotonic));
+    var marks: [max_members]Mark = undefined;
+    try testing.expectEqual(4, g.snapshot(&marks));
+    try testing.expect(marks[0].state == .failed and marks[1].state == .ok and marks[3].state == .unknown);
+
+    // b stops too: c accepts and carries nothing, a is still in Russia, d
+    // accepts no connection
+    const stamp = g.stamp.load(.monotonic);
+    Fake.alive[1] = false;
+    g.next_ms.store(0, .monotonic);
+    Fake.fail(&g, 3);
+    try testing.expectEqual(1, g.exhausted.load(.monotonic));
+    try testing.expect(!g.verified());
+    try testing.expect(g.stamp.load(.monotonic) != stamp);
+    _ = g.snapshot(&marks);
+    try testing.expect(marks[0].state == .failed and marks[1].state == .failed and marks[2].state == .failed);
+
+    // the network itself is down: that is not the servers' fault
+    g.next_ms.store(0, .monotonic);
+    Fake.accepts = @splat(null);
+    Fake.fail(&g, 3);
+    try testing.expectEqual(1, g.exhausted.load(.monotonic));
+
+    // outside a pool a Russian exit is an exit like any other
+    var plain = Fake.group();
+    plain.check_exit = true;
+    Fake.alive = .{ true, false, false, false };
+    Fake.accepts = .{ 3, null, null, null };
+    Fake.exits[0] = "RU".*;
+    plain.set(&.{Fake.server("a.example")});
+    Fake.settle(&plain);
+    try testing.expect(plain.verified());
+    try testing.expectEqualStrings("RU", &plain.inUse().exit);
+}
+
+test "a pool asks its first few servers at once and takes the one that answers, not the first in line" {
+    var g = Fake.group();
+    g.pool = true;
+    g.check_exit = true;
+    // a carries nothing, b and c do: nobody waits for a
+    Fake.alive = .{ false, true, true, false };
+    Fake.accepts = .{ 3, 5, 9, null };
+    Fake.exits = .{ unknown, "NL".*, "DE".*, unknown };
+    g.set(&.{ Fake.server("a.example"), Fake.server("b.example"), Fake.server("c.example"), Fake.server("d.example") });
+    while (Fake.switched.load(.monotonic) == 0) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    Fake.settle(&g);
+    try testing.expectEqual(1, g.activeIndex());
+    try testing.expect(g.verified());
+    // three asked at once, no recovery after
+    try testing.expectEqual(3, Fake.probes.load(.monotonic));
+    try testing.expectEqual(0, g.exhausted.load(.monotonic));
+
+    // the main server answers itself: it stays, and no flow is cut
+    var h = Fake.group();
+    h.pool = true;
+    h.check_exit = true;
+    Fake.alive = .{ true, true, false, false };
+    Fake.exits = .{ "FI".*, "NL".*, unknown, unknown };
+    h.set(&.{ Fake.server("a.example"), Fake.server("b.example") });
+    Fake.settle(&h);
+    try testing.expectEqual(0, h.activeIndex());
+    try testing.expect(h.verified());
+    try testing.expectEqual(0, Fake.switched.load(.monotonic));
+    try testing.expectEqualStrings("FI", &h.inUse().exit);
+}
+
+test "a pool measures only the few servers it would try first" {
+    var g = Fake.group();
+    g.pool = true;
+    g.set(&.{ Fake.server("a.example"), Fake.server("b.example"), Fake.server("c.example"), Fake.server("d.example") });
+    g.set(&.{ Fake.server("a.example"), Fake.server("b.example"), Fake.server("c.example"), Fake.server("d.example"), Fake.server("a2.example"), Fake.server("b2.example") });
+    Fake.found = @splat(.{ .state = .ok, .reply_ms = 50, .speed = 1 << 20 });
+    g.measure_ms.store(1, .monotonic);
+    g.report(.carried);
+    g.tick();
+    Fake.settle(&g);
+    try testing.expectEqual(3, Fake.measured.load(.monotonic));
+    try testing.expect(g.measure_ms.load(.monotonic) > g.nowMs() + 90 * 60_000);
 }
 
 test "the cost of a server: response time plus a megabyte's transfer" {

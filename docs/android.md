@@ -27,6 +27,53 @@ The native interface is one function that takes a descriptor. Everything else is
 over that socket (the messages are listed at the top of `src/android/session.zig`), so
 the core's side is tested on the build machine by `zig build test`.
 
+## The simple mode
+
+It is what the app starts in (Settings, "Simple mode"): a new installation, and once an
+installation that comes from a version without the mode; what its user chose there before
+is kept and comes back when the mode is switched off. There is one screen: the switch, the server
+in use, the speed, and the settings behind a mark in the corner. Nothing is chosen:
+
+- With no subscription yet, the switch takes the link on the clipboard (or asks for one,
+  or a QR code), and the VPN comes up as soon as the servers are there. A `blackwall://`
+  link does the same.
+- The server is the best of the whole list (`State.pool` in `src/core/model.zig`): the
+  ones a real request went through before come first, cheapest first; then the ones
+  nobody asked yet, fastest to connect first; then the ones that failed, longest ago
+  first. The starred servers and a server chosen in the full mode play no part.
+- A server counts as working only after a real request through it: Cloudflare's trace
+  page (which also says where it exits; a server that exits in Russia is refused), and
+  an answer from YouTube, Instagram and Telegram (`sites` in `src/core/failover.zig`).
+  The first few candidates are asked at once and the first to answer is used. Until
+  then the switch shows "busy", not "on".
+- What every check found is kept with the server in `config.json`, so the next start
+  begins with a server known to work.
+- When the server in use stops carrying traffic, the next ones of the group take over
+  as in the full mode; when none of the group's eleven does, the next ones of the list
+  come (`nextBatch` in `src/android/session.zig`). When the whole list said no, the
+  subscription is downloaded again (not more often than every ten minutes), the switch
+  turns red, and the round starts over after a wait that grows to five minutes.
+  Traffic is held all that time; nothing goes out directly.
+- The reserve is measured sparingly: a megabyte through each of its best three, every
+  two hours, only while traffic flows.
+
+`BLACKWALL_POOL_E2E` (links, one a line, of which only the one named `GOOD` works) runs
+the whole of it against real servers in `zig build test`; `blackwall-proxy pool <link>`
+says what the check makes of one server.
+
+## Russian applications outside the VPN
+
+`lists/ru-apps.txt` names the applications of Russia (banks, Gosuslugi, marketplaces,
+Yandex, VK): a package a line, a line ending in a dot for everything that starts with
+it, `!` for an exception (the browsers stay in the VPN, where the sites of Russia go
+direct anyway). The shell tells the core which applications are installed
+(`installed`), and the core adds the listed ones without a rule of their own to the
+plan's `except`: Android leaves them out of the VPN, so they see the ordinary network
+and the home address, at no cost to the tunnel. Settings, "Russian apps outside the
+VPN" (on by default, in either mode); the list is bundled and fetched from the
+repository once a day, like the sites' one. What cannot be hidden without root is that
+a `tun` interface exists on the device at all.
+
 ## How routes map onto Android
 
 Android's own per-application VPN does most of the work, at no cost to the tunnel:

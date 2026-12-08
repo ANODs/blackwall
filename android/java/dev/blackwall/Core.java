@@ -1,6 +1,10 @@
 package dev.blackwall;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ResolveInfo;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -32,6 +36,7 @@ import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -140,6 +145,49 @@ final class Core {
         reader.start();
         send("init", "dir", app.getFilesDir().getAbsolutePath());
         watchNetwork();
+        watchPackages();
+    }
+
+    /**
+     * The applications on the device (the ones with a launcher entry), told
+     * to the core now and whenever one comes or goes: it keeps the Russian
+     * ones out of the VPN.
+     */
+    private void watchPackages() {
+        tellInstalled();
+        IntentFilter f = new IntentFilter();
+        f.addAction(Intent.ACTION_PACKAGE_ADDED);
+        f.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        f.addDataScheme("package");
+        BroadcastReceiver r = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent in) {
+                tellInstalled();
+            }
+        };
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED);
+            else app.registerReceiver(r, f);
+        } catch (RuntimeException e) {
+            // the list as it was at the start will do
+        }
+    }
+
+    private void tellInstalled() {
+        downloads.execute(() -> {
+            JSONArray apps = new JSONArray();
+            try {
+                Intent launch = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                HashSet<String> seen = new HashSet<>();
+                seen.add(app.getPackageName());
+                for (ResolveInfo r : app.getPackageManager().queryIntentActivities(launch, 0)) {
+                    if (seen.add(r.activityInfo.packageName)) apps.put(r.activityInfo.packageName);
+                }
+            } catch (RuntimeException e) {
+                return;
+            }
+            send("installed", "apps", apps);
+        });
     }
 
     void listen(Listener l) {
