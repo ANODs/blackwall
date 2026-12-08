@@ -1,0 +1,1 @@
+A simple mode, on by default: paste a subscription and switch on. The server is picked from the whole list and used only after YouTube, Instagram and Telegram answer through it; when it stops working the next one takes over. Russian apps stay outside the VPN. Settings, "Simple mode" brings the full window back.
