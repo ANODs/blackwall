@@ -2,11 +2,12 @@
 //!
 //! A flow has a local side (an application on the SOCKS port, or a TCP
 //! connection terminated by the TUN stack) and goes out direct, blocked, or
-//! through a server: VLESS, Trojan, VMess or Shadowsocks. The connection to
-//! a server is built in layers, TCP -> TLS or REALITY (or neither) -> a
-//! transport (none, WebSocket, HTTPUpgrade, gRPC, XHTTP) -> the protocol,
-//! and every protocol takes every layer it allows (Shadowsocks: plain TCP
-//! only; Trojan: never without TLS).
+//! through a server: VLESS, Trojan, VMess, Shadowsocks or TrustTunnel. The
+//! connection to a server is built in layers, TCP -> TLS or REALITY (or
+//! neither) -> a transport (none, WebSocket, HTTPUpgrade, gRPC, XHTTP) ->
+//! the protocol, and every protocol takes every layer it allows
+//! (Shadowsocks: plain TCP only; Trojan: never without TLS; TrustTunnel:
+//! TLS, then an HTTP/2 CONNECT stream of its own).
 //!
 //! VLESS on raw TCP may use the Vision flow: once the inner connection is
 //! TLS 1.3 both directions switch to raw TCP, so bulk traffic is encrypted
@@ -25,6 +26,7 @@ const xhttp = @import("xhttp.zig");
 const trojan = @import("trojan.zig");
 const shadowsocks = @import("shadowsocks.zig");
 const vmess = @import("vmess.zig");
+const trusttunnel = @import("trusttunnel.zig");
 const vision = @import("vision.zig");
 const sys = @import("sys.zig");
 const sniff = @import("sni.zig");
@@ -326,7 +328,22 @@ pub const Upstream = struct {
                 c.* = .init(io, s, target, l.r, l.w, l.take(p.cr), l.take(p.cw));
                 l.cipher = .{ .shadowsocks = c };
             },
+            .trusttunnel => {
+                var ab: [trusttunnel.authority_max]u8 = undefined;
+                try u.openConnect(ob, trusttunnel.authority(&ab, target), comptime trusttunnel.userAgent("unknown"));
+            },
             else => {},
+        }
+    }
+
+    /// TrustTunnel: open the connection's one stream, a CONNECT to `to` (a
+    /// destination, or `_udp2` for UDP). It leaves at once; the answer
+    /// shows on the first read.
+    pub fn openConnect(u: *Upstream, ob: *const Outbound, to: []const u8, agent: []const u8) !void {
+        const l = u.layer orelse return error.NoLayer;
+        switch (l.transport) {
+            .tt => |c| try c.connect(&ob.trusttunnel, to, agent),
+            else => return error.NoLayer,
         }
     }
 
@@ -348,6 +365,7 @@ pub const Upstream = struct {
                 // answers the server's PINGs and returns flow-control credit
                 .grpc => |c| return c.closeWrite() catch {},
                 .xhttp => |c| return c.closeWrite() catch {},
+                .tt => |c| return c.closeWrite() catch {},
                 // a byte stream on the records: only this thread writes them
                 .none, .httpupgrade => if (u.tls) u.rw.closeNotify() catch {},
             }
@@ -387,6 +405,11 @@ pub const Upstream = struct {
                 else => {},
             },
             .xhttp => |c| if (c.read_err) |e| if (e == error.XhttpRejected) {
+                u.layer_status = c.status;
+                return e;
+            },
+            // another status is a destination the server could not reach
+            .tt => |c| if (c.read_err) |e| if (e == error.TtAuthFailed) {
                 u.layer_status = c.status;
                 return e;
             },
@@ -445,6 +468,15 @@ const Plan = struct {
         const cipher = p.cr != 0;
         // a cipher opens chunks in its own buffer: below it nothing is copied from
         const top: usize = if (cipher) 512 else 16 * 1024;
+        if (ob.* == .trusttunnel) {
+            // HTTP/2 takes frame headers from the records; payload goes past it
+            p.sr = 64;
+            p.tr = top;
+            // a DATA frame and its header in one TLS record
+            p.tw = 16 * 1024 - 9;
+            p.state += room(trusttunnel.Conn);
+            return p;
+        }
         switch (v.transport.*) {
             .raw => {
                 // VLESS works on the records (Vision) or the socket itself
@@ -511,6 +543,8 @@ const Layer = struct {
         httpupgrade: *httpupgrade.Conn,
         grpc: *grpc.Conn,
         xhttp: *xhttp.Conn,
+        /// TrustTunnel's CONNECT stream
+        tt: *trusttunnel.Conn,
     } = .none,
     cipher: union(enum) {
         none,
@@ -678,7 +712,7 @@ pub const Flow = struct {
             },
             .dpi => try f.runDpi(local, target),
             .vless => try f.runVless(ob, local, target),
-            .trojan, .shadowsocks, .vmess => try f.runStream(ob, local, target),
+            .trojan, .shadowsocks, .vmess, .trusttunnel => try f.runStream(ob, local, target),
         }
     }
 
@@ -933,14 +967,22 @@ pub const Flow = struct {
                 u.fault = .handshake;
                 return err;
             };
-            _ = tls13.handshake(io, &u.ur.interface, &u.uw.interface, .{
-                .server_name = t.server_name.slice(),
-                .roots = roots,
-                .alpn = t.alpn,
-            }, &u.rr, &u.rw) catch |err| {
+            var opts: tls13.Options = .{ .server_name = t.server_name.slice(), .roots = roots, .alpn = t.alpn };
+            if (ob.* == .trusttunnel) {
+                const tt = &ob.trusttunnel;
+                opts.verify_name = tt.verifyName();
+                opts.pins = tt.pinned();
+                opts.random = tt.clientRandom(io);
+            }
+            const negotiated = tls13.handshake(io, &u.ur.interface, &u.uw.interface, opts, &u.rr, &u.rw) catch |err| {
                 u.fault = .handshake;
                 return err;
             };
+            // TrustTunnel's CONNECT runs on HTTP/2 only
+            if (ob.* == .trusttunnel and !negotiated.h2) {
+                u.fault = .handshake;
+                return error.TtNoHttp2;
+            }
         }
 
         try f.openLayer(ob, v, u);
@@ -963,7 +1005,13 @@ pub const Flow = struct {
             w = &l.sw.interface;
         }
         switch (v.transport.*) {
-            .raw => {},
+            .raw => if (ob.* == .trusttunnel) {
+                const c = l.make(trusttunnel.Conn);
+                c.init(io, r, w, l.take(p.tr), l.take(p.tw));
+                l.transport = .{ .tt = c };
+                r = c.reader();
+                w = c.writer();
+            },
             .ws => |*h| {
                 const c = l.make(ws.Conn);
                 c.* = .init(io, r, w, l.take(p.tr), l.take(p.tw));
@@ -1084,8 +1132,9 @@ pub const Flow = struct {
         back.join();
     }
 
-    /// Trojan, VMess, Shadowsocks: after the request the application's data
-    /// goes as it is, inside the protocol's cipher if it has one.
+    /// Trojan, VMess, Shadowsocks, TrustTunnel: after the request the
+    /// application's data goes as it is, inside the protocol's cipher if it
+    /// has one.
     fn runStream(f: *const Flow, ob: *const Outbound, local: *Local, target: *const Target) !void {
         const io = f.io;
         var conn: Upstream = undefined;
@@ -1471,6 +1520,17 @@ test "a connection's layer: only what the protocol and the transport need" {
         carved += 1;
     };
     try t.expectEqual(5 * 2 + 5 + 5 * 2 + 2 - 2, carved);
+
+    // TrustTunnel: HTTP/2 inside TLS, a frame's worth each way, carved whole
+    const tt = try outboundFromLink("tt://?AQFoBQF1BgFw", "h", 443);
+    const tp = Plan.of(&tt, &tt.via().?, true).?;
+    try t.expect(tp.buffers() < 33 * 1024);
+    const l = try Layer.create(tp);
+    defer l.destroy();
+    _ = .{ l.take(tp.sr), l.take(tp.sw) };
+    _ = l.make(trusttunnel.Conn);
+    _ = .{ l.take(tp.tr), l.take(tp.tw) };
+    try t.expect(l.used <= l.block.len and l.block.len - l.used < 3 * Layer.block_align);
 }
 
 test "vless header layout" {

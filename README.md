@@ -17,7 +17,8 @@
 </p>
 
 BLACKWALL is a client for the servers you already have: paste a subscription link or a
-single key, and it carries your traffic over VLESS, Trojan, Shadowsocks or VMess. What
+single key, and it carries your traffic over VLESS, Trojan, Shadowsocks, VMess or
+TrustTunnel. What
 sets it apart is where the decisions are made. Every application gets its own route
 (through the VPN, through one particular server, straight to the internet, or nowhere),
 and the protection around those routes is built so that an application you sent through
@@ -171,13 +172,15 @@ bugs were found and fixed.
 | Trojan | TLS, REALITY | TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP |
 | VMess (AEAD) | TLS, REALITY, none | TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP |
 | Shadowsocks | AEAD (AES-GCM, ChaCha20) and 2022 (BLAKE3) | TCP, UDP |
+| TrustTunnel | TLS | HTTP/2 |
 
 Every combination above is checked against a real [Xray](https://github.com/XTLS/Xray-core)
 server: a download, an upload and a small request per link. UDP goes through every
 protocol and is checked the same way, a datagram and a DNS query per protocol
 (`blackwall-proxy udp <link> <ip:port>`). Link formats understood:
-`vless://`, `trojan://`, `ss://`, `vmess://` (both the base64 JSON and the URL form), and
-Xray JSON subscriptions.
+`vless://`, `trojan://`, `ss://`, `vmess://` (both the base64 JSON and the URL form),
+`tt://` and Xray JSON subscriptions. TrustTunnel has no Xray server to check against; it
+was checked by hand against a working TrustTunnel endpoint, TCP and UDP both.
 
 The TLS ClientHello follows Chrome's, the WebSocket and HTTPUpgrade requests match Xray's
 byte for byte, and server certificates are always verified. A server whose front answers
@@ -278,7 +281,7 @@ flowchart LR
         tun --> stack["TCP/IP stack<br>fake-IP DNS"]
         stack --> who["Which application?"]
         who --> route{"Route"}
-        route -->|VPN| out["VLESS / Trojan / VMess / Shadowsocks<br>TLS 1.3, REALITY, WS, gRPC, XHTTP"]
+        route -->|VPN| out["VLESS / Trojan / VMess / Shadowsocks / TrustTunnel<br>TLS 1.3, REALITY, WS, gRPC, XHTTP"]
         route -->|direct| direct["Physical interface"]
         route -->|block| drop["Refused"]
     end
@@ -450,7 +453,7 @@ src/
     ipstack/               TCP/IP stack, packets, DNS and fake addresses
     tls13.zig, vision.zig  TLS 1.3, REALITY, Vision
     ws.zig, httpupgrade.zig, grpc.zig, xhttp.zig, h2.zig, hpack.zig, browser.zig
-    trojan.zig, vmess.zig, shadowsocks.zig, xudp.zig, udp_out.zig
+    trojan.zig, vmess.zig, shadowsocks.zig, trusttunnel.zig, xudp.zig, udp_out.zig
     dpi.zig, sni.zig       the DPI bypass route; names from a flow's first bytes
     failover.zig           the main server and its reserve
     model.zig, store.zig   the configuration and its file
@@ -489,8 +492,10 @@ docs/                      Windows, Android, updates, privacy, release notes, sc
   set to Direct.
 - QUIC from proxied applications is dropped on purpose so that browsers fall back to TCP.
   Other UDP goes through every protocol (XUDP over VLESS and VMess, UDP associations over
-  Trojan, Shadowsocks UDP), except Shadowsocks 2022 through a relay (identity headers),
-  where it is dropped.
+  Trojan, Shadowsocks UDP, the UDP stream of TrustTunnel), except Shadowsocks 2022
+  through a relay (identity headers), where it is dropped.
+- TrustTunnel goes over HTTP/2 even when its link asks for HTTP/3, with one connection
+  per flow. A `tt://` link that only names a subscription is not read.
 - XHTTP supports the stream-one mode.
 - "DPI bypass" reshapes the TLS ClientHello of a direct connection (two records, two
   segments, or the first segment with TTL 1, whichever gets through for that host). It

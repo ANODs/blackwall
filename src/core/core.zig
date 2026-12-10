@@ -17,6 +17,7 @@ pub const xhttp = @import("xhttp.zig");
 pub const trojan = @import("trojan.zig");
 pub const shadowsocks = @import("shadowsocks.zig");
 pub const vmess = @import("vmess.zig");
+pub const trusttunnel = @import("trusttunnel.zig");
 pub const vision = @import("vision.zig");
 pub const xudp = @import("xudp.zig");
 pub const sys = @import("sys.zig");
@@ -64,6 +65,7 @@ test {
     _ = trojan;
     _ = shadowsocks;
     _ = vmess;
+    _ = trusttunnel;
     _ = vision;
     _ = xudp;
     _ = sys;

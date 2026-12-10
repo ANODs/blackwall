@@ -242,6 +242,17 @@ pub fn respond(out: []u8, query: []const u8, q: *const Question, rcode: u4, answ
     return w.buffered().len;
 }
 
+pub const query_max = 12 + 256 + 4;
+
+/// A recursive query for the A records of `name`, with the id `id`.
+pub fn queryA(out: *[query_max]u8, id: [2]u8, name: []const u8) ?[]const u8 {
+    out[0..12].* = .{ id[0], id[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const nlen = encodeName(out[12..][0..256], name) orelse return null;
+    std.mem.writeInt(u16, out[12 + nlen ..][0..2], type_a, .big);
+    std.mem.writeInt(u16, out[14 + nlen ..][0..2], 1, .big);
+    return out[0 .. 16 + nlen];
+}
+
 /// Encode a domain name in wire format into `out`.
 fn encodeName(out: []u8, name: []const u8) ?usize {
     var n: usize = 0;
@@ -446,15 +457,12 @@ pub const Resolver = struct {
     }
 
     fn ask(r: *Resolver, name: []const u8) !struct { packet.Addr, u32 } {
-        var q: [300]u8 = undefined;
+        var q: [query_max]u8 = undefined;
         var id: [2]u8 = undefined;
         r.io.random(&id);
-        q[0..12].* = .{ id[0], id[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
-        const nlen = encodeName(q[12..][0..256], name) orelse return error.BadName;
-        std.mem.writeInt(u16, q[12 + nlen ..][0..2], type_a, .big);
-        std.mem.writeInt(u16, q[14 + nlen ..][0..2], 1, .big);
+        const query = queryA(&q, id, name) orelse return error.BadName;
         var resp: [1500]u8 = undefined;
-        const n = try r.forward(q[0 .. 16 + nlen], &resp);
+        const n = try r.forward(query, &resp);
         return firstA(resp[0..n]) orelse error.NoAddress;
     }
 

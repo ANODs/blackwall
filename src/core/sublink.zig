@@ -1,13 +1,14 @@
 //! Local parsing of subscription bodies and single connection links.
 //! Nothing here touches the network or runs anything: text in, servers out.
 //!
-//! Supported link schemes: vless, trojan, ss, vmess, hysteria2 / hy2, tuic,
-//! wireguard / wg. A body may be a plain list of links or the same list
+//! Supported link schemes: vless, trojan, ss, vmess, tt (TrustTunnel),
+//! hysteria2 / hy2, tuic, wireguard / wg. A body may be a plain list of links or the same list
 //! wrapped in base64 (standard or URL-safe alphabet).
 
 const std = @import("std");
 const model = @import("model.zig");
 const vmess = @import("vmess.zig");
+const trusttunnel = @import("trusttunnel.zig");
 
 pub const Parsed = struct {
     arena: std.heap.ArenaAllocator,
@@ -491,12 +492,28 @@ pub fn parseLink(a: std.mem.Allocator, link: []const u8) LinkError!model.State.N
             .{ "ss", .shadowsocks },      .{ "hysteria2", .hysteria2 },
             .{ "hy2", .hysteria2 },       .{ "tuic", .tuic },
             .{ "wireguard", .wireguard }, .{ "wg", .wireguard },
-            .{ "vmess", .vmess },
+            .{ "vmess", .vmess },         .{ "tt", .trusttunnel },
         };
         for (map) |m| if (std.ascii.eqlIgnoreCase(scheme, m[0])) break :blk m[1];
         for (scheme) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return error.Malformed;
         return error.UnsupportedScheme;
     };
+
+    // TrustTunnel: base64 of fields that name the server and its address
+    if (protocol == .trusttunnel) {
+        const buf = try a.create([trusttunnel.link_max]u8);
+        const sum = trusttunnel.linkSummary(link, buf) orelse return error.Malformed;
+        // a name after the link stands in for one the payload lacks
+        const remark = if (sum.name.len > 0) sum.name else if (std.mem.lastIndexOfScalar(u8, rest, '#')) |i| try percentDecode(a, rest[i + 1 ..]) else "";
+        return named(a, remark, .{
+            .name = "",
+            .host = try a.dupe(u8, sum.host),
+            .port = sum.port,
+            .protocol = protocol,
+            .security = .tls,
+            .link = try a.dupe(u8, link),
+        });
+    }
 
     var fragment: []const u8 = "";
     if (std.mem.lastIndexOfScalar(u8, rest, '#')) |i| {
@@ -866,6 +883,27 @@ test "a '/' in a password is not the end of the address" {
     const legacy = try parseLink(a, try std.fmt.bufPrint(&link_buf, "ss://{s}#old", .{b64}));
     try std.testing.expectEqualStrings("9.8.7.6", legacy.host);
     try std.testing.expectEqual(443, legacy.port);
+}
+
+test "TrustTunnel: the server, its port and name come from the payload" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // the shape of a provider's link, secrets replaced
+    const link = "tt://?AAECARJzeW5jLmV4YW1wbGUuY2xpY2sFB21hY2Jvb2sGD3NlY3JldC1wYXNzd29yZAIPMTkxLjAuMi4yNDU6NDQzD0BAMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZgwVRnJhbmtmdXJ0IERFIFBybyAoSDIpDRAHMS4xLjEuMQc4LjguOC44";
+    const sv = try parseLink(a, link);
+    try std.testing.expectEqual(model.Protocol.trusttunnel, sv.protocol);
+    try std.testing.expectEqual(model.Security.tls, sv.security);
+    try std.testing.expectEqualStrings("191.0.2.245", sv.host);
+    try std.testing.expectEqual(443, sv.port);
+    try std.testing.expectEqualSlices(u8, "DE", &sv.country);
+    try std.testing.expectEqualStrings(link, sv.link);
+    // a pasted list: one with a name after it, one that names no address
+    var p = try parseBody(std.testing.allocator, link ++ "\ntt://?AQFoBQF1BgFwAgVoOjQ0Mw#Home%20server\ntt://?AQFoBQF1BgFw\n");
+    defer p.deinit();
+    try std.testing.expectEqual(2, p.servers.len);
+    try std.testing.expectEqualStrings("Home server", p.servers[1].name);
+    try std.testing.expectEqual(1, p.malformed);
 }
 
 test "empty body is an error, not an empty success" {

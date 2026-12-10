@@ -59,6 +59,15 @@ pub const Options = struct {
     /// Required without `reality`.
     roots: ?*const crypto.Certificate.Bundle = null,
     alpn: Alpn = .h2_http11,
+    /// Ordinary TLS: the name the certificate must carry, when it is not
+    /// the one sent as SNI (a TrustTunnel link with a custom SNI).
+    verify_name: ?[]const u8 = null,
+    /// Ordinary TLS: certificates trusted besides `roots`, by the SHA-256
+    /// of their DER (a TrustTunnel link carries a self-signed server's own).
+    pins: []const [32]u8 = &.{},
+    /// The ClientHello's random, for a server that reads something in it
+    /// (a TrustTunnel auth key); fresh random bytes otherwise.
+    random: ?[32]u8 = null,
 };
 
 /// What the server chose.
@@ -458,7 +467,7 @@ pub fn handshake(io: Io, r: *Io.Reader, w: *Io.Writer, opts: Options, rr: *Recor
     // straight from the link) would overrun the hello's buffer
     if (opts.server_name.len > 253) return error.TlsIllegalParameter;
     var random: [32]u8 = undefined;
-    io.random(&random);
+    if (opts.random) |given| random = given else io.random(&random);
     const x_kp = X25519.KeyPair.generate(io);
     const kem_kp = MLKem768.KeyPair.generate(io);
 
@@ -497,7 +506,8 @@ pub fn handshake(io: Io, r: *Io.Reader, w: *Io.Writer, opts: Options, rr: *Recor
     const peer: Peer = .{
         .auth_key = auth_key,
         .roots = opts.roots,
-        .server_name = opts.server_name,
+        .server_name = opts.verify_name orelse opts.server_name,
+        .pins = opts.pins,
         .now_sec = Io.Clock.real.now(io).toSeconds(),
     };
     return switch (sh.suite) {
@@ -509,8 +519,10 @@ pub fn handshake(io: Io, r: *Io.Reader, w: *Io.Writer, opts: Options, rr: *Recor
 const Peer = struct {
     /// REALITY: the certificate is bound to this key
     auth_key: ?[32]u8,
-    /// ordinary TLS: chain to these roots, naming `server_name`
+    /// ordinary TLS: chain to these roots (or to a pinned certificate),
+    /// naming `server_name`
     roots: ?*const crypto.Certificate.Bundle,
+    pins: []const [32]u8 = &.{},
     server_name: []const u8,
     now_sec: i64,
 };
@@ -670,7 +682,7 @@ fn finish(
                     } else {
                         var plain_buf: [max_cert_message]u8 = undefined;
                         const certs = if (msg[0] == 11) body else try decompressCertificate(body, &plain_buf);
-                        leaf = try verifyChain(certs, peer.server_name, peer.roots.?, peer.now_sec);
+                        leaf = try verifyChain(certs, peer.server_name, peer.roots.?, peer.pins, peer.now_sec);
                     }
                     // the message as sent is what the transcript covers
                     transcript.update(msg);
@@ -855,8 +867,9 @@ fn derElement(bytes: []const u8, i: u32) ?crypto.Certificate.der.Element {
 /// Check a TLS 1.3 Certificate message (leaf first): every certificate is
 /// signed by the next, one of them by a trusted root, all are within their
 /// validity, every one that signs another is a certificate authority, and
-/// the leaf names `host`. Returns the leaf's key.
-fn verifyChain(body: []const u8, host: []const u8, roots: *const crypto.Certificate.Bundle, now_sec: i64) HandshakeError!LeafKey {
+/// the leaf names `host`. A certificate in `pins` (SHA-256 of its DER)
+/// stands for a trusted root: the chain may end at it. Returns the leaf's key.
+fn verifyChain(body: []const u8, host: []const u8, roots: *const crypto.Certificate.Bundle, pins: []const [32]u8, now_sec: i64) HandshakeError!LeafKey {
     const Cert = crypto.Certificate;
     var c: Cursor = .{ .b = body };
     if ((try c.vec(u8)).len != 0) return error.TlsIllegalParameter; // request context
@@ -882,6 +895,11 @@ fn verifyChain(body: []const u8, host: []const u8, roots: *const crypto.Certific
             var k: LeafKey = .{ .algo = parsed.pub_key_algo, .buf = undefined, .len = @intCast(key.len) };
             @memcpy(k.buf[0..key.len], key);
             leaf = k;
+        }
+        if (pins.len > 0) {
+            var digest: [32]u8 = undefined;
+            crypto.hash.sha2.Sha256.hash(der, &digest, .{});
+            for (pins) |pin| if (std.mem.eql(u8, &pin, &digest)) return leaf.?;
         }
         if (roots.verify(parsed, now_sec)) |_| {
             return leaf.?;
@@ -1312,9 +1330,18 @@ test "a chain is trusted only through certificate authorities" {
 
     var buf: [2048]u8 = undefined;
     // the holder's own certificate is fine for their own name
-    _ = try verifyChain(testCertificateMessage(&buf, &.{own}), "own.example", &roots, now);
+    _ = try verifyChain(testCertificateMessage(&buf, &.{own}), "own.example", &roots, &.{}, now);
     // but it signs nothing: the forged one fails however it is presented
-    try std.testing.expectError(error.TlsCertificateUntrusted, verifyChain(testCertificateMessage(&buf, &.{ forged, own }), "victim.example", &roots, now));
+    try std.testing.expectError(error.TlsCertificateUntrusted, verifyChain(testCertificateMessage(&buf, &.{ forged, own }), "victim.example", &roots, &.{}, now));
+
+    // a pinned certificate stands for a root, and for nothing more
+    var no_roots: crypto.Certificate.Bundle = .empty;
+    var pin: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash(own, &pin, .{});
+    try std.testing.expectError(error.TlsCertificateUntrusted, verifyChain(testCertificateMessage(&buf, &.{own}), "own.example", &no_roots, &.{}, now));
+    _ = try verifyChain(testCertificateMessage(&buf, &.{own}), "own.example", &no_roots, &.{pin}, now);
+    try std.testing.expectError(error.TlsCertificateHostMismatch, verifyChain(testCertificateMessage(&buf, &.{own}), "other.example", &no_roots, &.{pin}, now));
+    try std.testing.expectError(error.TlsCertificateUntrusted, verifyChain(testCertificateMessage(&buf, &.{ forged, own }), "victim.example", &no_roots, &.{pin}, now));
     try std.testing.expect(!isAuthority(own));
     try std.testing.expect(isAuthority(roots.bytes.items));
     // malformed input is no authority, and no crash

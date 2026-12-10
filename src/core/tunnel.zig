@@ -707,7 +707,7 @@ pub const Tunnel = struct {
             .dpi => if (dst.port == 443) t.rememberDrop(key, stats) else t.startDirect(key, payload, stats),
             // QUIC of proxied apps is dropped: browsers fall back to TCP,
             // which the servers carry far more efficiently
-            .vless, .vmess, .trojan, .shadowsocks => if (dst.port == 443 and t.dropQuic())
+            .vless, .vmess, .trojan, .shadowsocks, .trusttunnel => if (dst.port == 443 and t.dropQuic())
                 t.rememberDrop(key, stats)
             else
                 t.startSession(src, dst, payload, snap, stats),

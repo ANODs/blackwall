@@ -11,6 +11,7 @@ pub const Protocol = enum {
     tuic,
     wireguard,
     vmess,
+    trusttunnel,
 
     pub fn label(p: Protocol) []const u8 {
         return switch (p) {
@@ -21,6 +22,7 @@ pub const Protocol = enum {
             .tuic => "TUIC",
             .wireguard => "WG",
             .vmess => "VMess",
+            .trusttunnel => "TT",
         };
     }
 };

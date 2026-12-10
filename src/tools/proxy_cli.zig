@@ -10,8 +10,10 @@
 //!                                         that must open, the exit
 //!          blackwall-proxy udp <link> <ip:port>   one datagram through the
 //!                                         server and its answer (port 53:
-//!                                         a DNS query for example.com)
-//! A link is vless://, trojan://, ss:// or vmess://. `--trust <ca.pem>` in
+//!                                         a DNS query for example.com);
+//!                                         <name:port> sends to a name, as
+//!                                         the tunnel does for fake IPs
+//! A link is vless://, trojan://, ss://, vmess:// or tt://. `--trust <ca.pem>` in
 //! front of either form adds a certificate authority to the system's, for
 //! tests against a local server with a throwaway certificate.
 //! `--bind <interface>` (first) sends the tool's own connections out of that
@@ -113,8 +115,16 @@ pub fn main(init: std.process.Init) !void {
 
 /// One datagram to `to` through the server of `ob`, and what comes back.
 fn udpCheck(init: std.process.Init, dialer: core.proxy.Dialer, ob: core.proxy.Outbound, to: []const u8) !void {
-    const ip = try std.Io.net.IpAddress.parseLiteral(to);
-    const addr, const port = core.sys.fromIpAddress(ip);
+    var name: ?[]const u8 = null;
+    var addr: core.ipstack.packet.Addr = undefined;
+    var port: u16 = undefined;
+    if (std.Io.net.IpAddress.parseLiteral(to)) |ip| {
+        addr, port = core.sys.fromIpAddress(ip);
+    } else |_| {
+        const colon = std.mem.lastIndexOfScalar(u8, to, ':') orelse return std.debug.print("give ip:port or name:port\n", .{});
+        name = to[0..colon];
+        port = try std.fmt.parseInt(u16, to[colon + 1 ..], 10);
+    }
     const c = try init.gpa.create(core.udp_out.Conn);
     defer init.gpa.destroy(c);
     c.* = core.udp_out.Conn.init(init.io, ob) orelse return std.debug.print("this server carries no UDP\n", .{});
@@ -133,15 +143,39 @@ fn udpCheck(init: std.process.Init, dialer: core.proxy.Dialer, ob: core.proxy.Ou
     watchdog.detach();
     const query = [_]u8{ 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7 } ++ "example".* ++ [_]u8{3} ++ "com".* ++ [_]u8{ 0, 0, 1, 0, 1 };
     const payload: []const u8 = if (port == 53) &query else "ping through blackwall";
-    const peer: core.udp_out.Peer = .{ .port = port, .addr = if (core.ipstack.packet.isV4(&addr)) .{ .ip4 = addr[12..16].* } else .{ .ip6 = addr } };
+    const peer: core.udp_out.Peer = .{ .port = port, .addr = if (name) |n| .{ .domain = n } else if (core.ipstack.packet.isV4(&addr)) .{ .ip4 = addr[12..16].* } else .{ .ip6 = addr } };
+    // the answer is read on a thread of its own, as the tunnel does: a
+    // name may need an answer of its own first (TrustTunnel)
+    const Answer = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        got: ?[]u8 = null,
+        buf: [2048]u8 = undefined,
+        fn run(a: *@This(), io: std.Io, conn: *core.udp_out.Conn) void {
+            const d = (conn.recv(8000) catch return) orelse return;
+            const n = @min(d.payload.len, a.buf.len);
+            @memcpy(a.buf[0..n], d.payload[0..n]);
+            a.mutex.lockUncancelable(io);
+            a.got = a.buf[0..n];
+            a.cond.signal(io);
+            a.mutex.unlock(io);
+        }
+    };
+    var answer: Answer = .{};
+    const reader = try std.Thread.spawn(.{}, Answer.run, .{ &answer, init.io, c });
+    reader.detach();
     for (0..3) |_| {
         c.send(peer, payload) catch |err| return std.debug.print("send: {t}\n", .{err});
-        const d = (c.recv(3000) catch |err| return std.debug.print("recv: {t}\n", .{err})) orelse continue;
+        answer.mutex.lockUncancelable(init.io);
+        if (answer.got == null) answer.cond.waitTimeout(init.io, &answer.mutex, .{ .duration = .{ .raw = .fromMilliseconds(3000), .clock = .awake } }) catch {};
+        const got = answer.got;
+        answer.mutex.unlock(init.io);
+        const p = got orelse continue;
         const ms = std.Io.Clock.awake.now(init.io).toMilliseconds() - t0;
         if (port == 53) {
-            const ok = d.payload.len > 12 and d.payload[0] == 0x12 and d.payload[1] == 0x34 and std.mem.readInt(u16, d.payload[6..8], .big) > 0;
-            std.debug.print("{s}: a DNS answer of {d} bytes in {d} ms\n", .{ if (ok) "ok" else "BAD", d.payload.len, ms });
-        } else std.debug.print("answer in {d} ms: {s}\n", .{ ms, d.payload });
+            const ok = p.len > 12 and p[0] == 0x12 and p[1] == 0x34 and std.mem.readInt(u16, p[6..8], .big) > 0;
+            std.debug.print("{s}: a DNS answer of {d} bytes in {d} ms\n", .{ if (ok) "ok" else "BAD", p.len, ms });
+        } else std.debug.print("answer in {d} ms: {s}\n", .{ ms, p });
         return;
     }
     std.debug.print("no answer\n", .{});

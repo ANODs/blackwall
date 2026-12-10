@@ -15,7 +15,7 @@ no advertising, no crash reporting and no tracking in it, on any platform.
 ## What the app sends, and where
 
 - **Your traffic** goes to the VPN server you chose, encrypted by that server's
-  protocol (VLESS with REALITY or TLS, Trojan, VMess, Shadowsocks). What the server's
+  protocol (VLESS with REALITY or TLS, Trojan, VMess, Shadowsocks, TrustTunnel). What the server's
   operator does with it is governed by their policy, not this one.
 - **Your subscription link** is requested from the provider that gave it to you, to
   refresh the server list.

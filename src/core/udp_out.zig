@@ -8,6 +8,10 @@
 //!                payload per datagram (trojan.zig)
 //!   Shadowsocks  datagrams sealed one by one to the server's UDP port
 //!                (shadowsocks.Udp)
+//!   TrustTunnel  a CONNECT to `_udp2`: both ends' addresses and a length
+//!                per datagram (trusttunnel.zig). Addresses only: a name is
+//!                first resolved through the same stream, at the link's
+//!                DNS server
 //!
 //! One thread sends while another receives; `close` from either (or a
 //! third) ends both.
@@ -19,8 +23,10 @@ const xudp = @import("xudp.zig");
 const vision = @import("vision.zig");
 const trojan = @import("trojan.zig");
 const shadowsocks = @import("shadowsocks.zig");
+const trusttunnel = @import("trusttunnel.zig");
 const sys = @import("sys.zig");
 const packet = @import("ipstack/packet.zig");
+const dns = @import("ipstack/dns.zig");
 
 const Target = proxy.Target;
 
@@ -56,7 +62,11 @@ pub const Datagram = struct {
 /// writer keeps to; the others take more but gain nothing from it.
 pub const max_payload = xudp.max_payload;
 
-pub const Kind = enum { vless, vmess, trojan, shadowsocks };
+/// How long a name sent to over TrustTunnel waits for its address, per
+/// DNS server asked.
+const tt_dns_wait_ms = 1500;
+
+pub const Kind = enum { vless, vmess, trojan, shadowsocks, trusttunnel };
 
 pub fn kindOf(ob: *const proxy.Outbound) ?Kind {
     return switch (ob.*) {
@@ -64,6 +74,7 @@ pub fn kindOf(ob: *const proxy.Outbound) ?Kind {
         .vmess => .vmess,
         .trojan => .trojan,
         .shadowsocks => .shadowsocks,
+        .trusttunnel => .trusttunnel,
         .direct, .block, .dpi => null,
     };
 }
@@ -97,6 +108,21 @@ pub const Conn = struct {
     // Shadowsocks
     sock: ?sys.Udp = null,
     ss: shadowsocks.Udp = undefined,
+
+    // TrustTunnel
+    /// the source port our datagrams name; names are asked from the next one
+    tt_port: u16 = 0,
+    /// a name being resolved through the stream: the sender waits, the
+    /// receiver delivers the answer
+    tt_dns: struct {
+        mutex: Io.Mutex = .init,
+        cond: Io.Condition = .init,
+        id: [2]u8 = .{ 0, 0 },
+        waiting: bool = false,
+        answered: bool = false,
+        addr: ?[4]u8 = null,
+        ttl: u32 = 0,
+    } = .{},
 
     comptime {
         std.debug.assert(max_payload + shadowsocks.Udp.overhead_max <= @sizeOf(@FieldType(Conn, "sbuf")));
@@ -132,6 +158,10 @@ pub const Conn = struct {
                         c.unpad = .init(c.ob.vless.uuid);
                     },
                     .vmess => try c.up.attachMux(c.io, &c.ob),
+                    .trusttunnel => {
+                        c.tt_port = c.prng.random().intRangeAtMost(u16, 20000, 60000);
+                        try c.up.openConnect(&c.ob, "_udp2", comptime trusttunnel.userAgent("_udp2"));
+                    },
                     else => {},
                 }
             },
@@ -167,8 +197,82 @@ pub const Conn = struct {
                 const pkt = try c.ss.seal(c.io, &c.sbuf, &t, payload);
                 try c.sock.?.send(pkt);
             },
+            .trusttunnel => {
+                var t = to.target();
+                if (t.kind == .domain) {
+                    // no address for it: dropped, as UDP may be
+                    const a = c.ttResolve(t.addr()) orelse return;
+                    t = .fromEndpoint(.{ .addr = packet.v4(a), .port = t.port });
+                }
+                const w = c.up.writer();
+                try trusttunnel.writeDatagram(w, c.tt_port, &t, payload);
+                try w.flush();
+            },
         }
         c.first = false;
+    }
+
+    /// The address of `name`, asked through the server (its DNS server,
+    /// then a public one), or remembered from an earlier answer. The
+    /// sending thread waits for the receiving one to see the answer.
+    fn ttResolve(c: *Conn, name: []const u8) ?[4]u8 {
+        const now = Io.Clock.awake.now(c.io).toMilliseconds();
+        if (trusttunnel.names.get(c.io, name, now)) |a| return a;
+        const tt = &c.ob.trusttunnel;
+        const servers = [2][4]u8{ tt.dns, if (std.mem.eql(u8, &tt.dns, &.{ 8, 8, 8, 8 })) .{ 1, 1, 1, 1 } else .{ 8, 8, 8, 8 } };
+        const d = &c.tt_dns;
+        for (servers) |server| {
+            var id: [2]u8 = undefined;
+            c.io.random(&id);
+            var qb: [dns.query_max]u8 = undefined;
+            const query = dns.queryA(&qb, id, name) orelse return null;
+            d.mutex.lockUncancelable(c.io);
+            d.id = id;
+            d.waiting = true;
+            d.answered = false;
+            d.addr = null;
+            d.ttl = 0;
+            d.mutex.unlock(c.io);
+            var to: Target = .{ .kind = .ip4, .len = 4, .port = 53 };
+            to.bytes[0..4].* = server;
+            const w = c.up.writer();
+            trusttunnel.writeDatagram(w, c.tt_port +% 1, &to, query) catch return null;
+            w.flush() catch return null;
+
+            d.mutex.lockUncancelable(c.io);
+            defer d.mutex.unlock(c.io);
+            const deadline = Io.Clock.awake.now(c.io).toMilliseconds() + tt_dns_wait_ms;
+            while (!d.answered and !c.closed.load(.acquire)) {
+                const left = deadline - Io.Clock.awake.now(c.io).toMilliseconds();
+                if (left <= 0) break;
+                d.cond.waitTimeout(c.io, &d.mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+            }
+            d.waiting = false;
+            if (!d.answered) continue;
+            const a = d.addr orelse return null; // the name has no address
+            trusttunnel.names.put(c.io, name, a, d.ttl, now);
+            return a;
+        }
+        return null;
+    }
+
+    /// A datagram to our resolver port: the answer `ttResolve` waits for
+    /// (or a late one, dropped). False for everything else.
+    fn ttAnswer(c: *Conn, dg: *const trusttunnel.Datagram) bool {
+        if (dg.to_port != c.tt_port +% 1 or dg.from.port != 53) return false;
+        const msg = dg.payload;
+        if (msg.len < 12) return true;
+        const d = &c.tt_dns;
+        d.mutex.lockUncancelable(c.io);
+        defer d.mutex.unlock(c.io);
+        if (!d.waiting or d.answered or !std.mem.eql(u8, msg[0..2], &d.id)) return true;
+        d.answered = true;
+        if (dns.firstA(msg)) |ans| {
+            d.addr = ans[0][12..16].*;
+            d.ttl = ans[1];
+        }
+        d.cond.signal(c.io);
+        return true;
     }
 
     /// The end of what we send, where the protocol has a way to say it.
@@ -183,7 +287,7 @@ pub const Conn = struct {
                 c.up.writer().writeAll(&xudp.end_frame) catch return;
                 c.flush() catch {};
             },
-            .trojan, .shadowsocks => {},
+            .trojan, .shadowsocks, .trusttunnel => {},
         }
     }
 
@@ -242,6 +346,16 @@ pub const Conn = struct {
                 c.from = p.peer;
                 return .{ .from = Peer.of(&c.from), .payload = p.payload };
             },
+            .trusttunnel => while (true) {
+                const got = trusttunnel.readDatagram(c.up.reader(), &c.rbuf) catch |err| switch (err) {
+                    error.EndOfStream => return null,
+                    else => return err,
+                };
+                const d = got orelse continue; // too long for us
+                if (c.ttAnswer(&d)) continue;
+                c.from = d.from;
+                return .{ .from = Peer.of(&c.from), .payload = d.payload };
+            },
             .vless, .vmess => while (true) {
                 if (try c.reader.next()) |ev| switch (ev) {
                     .end => return null,
@@ -280,6 +394,12 @@ pub const Conn = struct {
     /// End the session: a thread in `recv` returns soon after.
     pub fn close(c: *Conn) void {
         if (c.closed.swap(true, .acq_rel)) return;
+        if (c.kind == .trusttunnel) {
+            // a sender waiting for a name gives up
+            c.tt_dns.mutex.lockUncancelable(c.io);
+            c.tt_dns.cond.broadcast(c.io);
+            c.tt_dns.mutex.unlock(c.io);
+        }
         if (!c.connected.load(.acquire)) return;
         if (c.kind != .shadowsocks) c.up.stream.shutdown(c.io, .both) catch {};
     }

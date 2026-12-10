@@ -2,7 +2,7 @@
 //! security (REALITY, TLS, none) and transport (raw, WebSocket, HTTPUpgrade,
 //! gRPC, XHTTP), and the destination of a flow. No I/O here: proxy.zig
 //! dials these, and the protocol files (trojan.zig, vmess.zig,
-//! shadowsocks.zig) take their shared pieces from here.
+//! shadowsocks.zig, trusttunnel.zig) take their shared pieces from here.
 
 const std = @import("std");
 const tls13 = @import("tls13.zig");
@@ -10,6 +10,7 @@ const xhttp = @import("xhttp.zig");
 const trojan = @import("trojan.zig");
 const shadowsocks = @import("shadowsocks.zig");
 const vmess = @import("vmess.zig");
+const trusttunnel = @import("trusttunnel.zig");
 const packet = @import("ipstack/packet.zig");
 
 pub const Reality = struct {
@@ -129,12 +130,15 @@ pub const Outbound = union(enum) {
     trojan: trojan.Trojan,
     shadowsocks: shadowsocks.Shadowsocks,
     vmess: vmess.Vmess,
+    /// HTTP/2 CONNECT inside TLS (tt:// links)
+    trusttunnel: trusttunnel.TrustTunnel,
 
     /// Null for the outbounds that use no server.
     pub fn via(o: *const Outbound) ?Via {
         return switch (o.*) {
             .direct, .block, .dpi => null,
             .shadowsocks => |*s| .{ .host = s.host, .port = s.port },
+            .trusttunnel => |*s| .{ .host = s.host, .port = s.port, .tls = &s.tls },
             inline .vless, .trojan, .vmess => |*s| .{
                 .host = s.host,
                 .port = s.port,
@@ -162,6 +166,8 @@ pub const Outbound = union(enum) {
             .trojan => |*t| std.mem.eql(u8, &t.key, &b.trojan.key),
             .shadowsocks => |*s| s.method == b.shadowsocks.method and std.mem.eql(u8, &s.key, &b.shadowsocks.key),
             .vmess => |*v| std.mem.eql(u8, &v.user.cmd_key, &b.vmess.user.cmd_key),
+            .trusttunnel => |*t| std.mem.eql(u8, t.user.slice(), b.trusttunnel.user.slice()) and
+                std.mem.eql(u8, t.password.slice(), b.trusttunnel.password.slice()),
         };
     }
 
@@ -220,7 +226,7 @@ pub fn carries(sv: anytype) bool {
 }
 
 /// What of a share link this build can actually carry: vless://, trojan://,
-/// ss:// or vmess://. `host` and `port` are the server's, already taken from
+/// ss://, vmess:// or tt://. `host` and `port` are the server's, already taken from
 /// the link (sublink.zig); slices in the result point into `link` and `host`.
 pub fn outboundFromLink(link: []const u8, host: []const u8, port: u16) LinkError!Outbound {
     const scheme = link[0 .. std.mem.indexOf(u8, link, "://") orelse return error.UnsupportedProtocol];
@@ -242,6 +248,11 @@ pub fn outboundFromLink(link: []const u8, host: []const u8, port: u16) LinkError
         .{ .vmess = vmess.fromLink(link, host, port) catch |err| return switch (err) {
             error.NotVmess => error.UnsupportedProtocol,
             error.BadId => error.BadUuid,
+            else => |e| e,
+        } }
+    else if (is(scheme, "tt"))
+        .{ .trusttunnel = trusttunnel.fromLink(link, host, port) catch |err| return switch (err) {
+            error.NotTrustTunnel => error.UnsupportedProtocol,
             else => |e| e,
         } }
     else
@@ -590,6 +601,14 @@ test "a link of any protocol becomes an outbound, or says what it lacks" {
     try t.expectError(error.UnsupportedTransport, outboundFromLink("vless://" ++ uuid ++ "@h:443" ++ x ++ "&security=tls", "h", 443));
     try t.expectError(error.UnsupportedTransport, outboundFromLink("vless://" ++ uuid ++ "@h:443" ++ x ++ "&mode=packet-up&security=reality&pbk=" ++ pbk, "h", 443));
     try t.expectError(error.UnsupportedTransport, outboundFromLink("vmess://" ++ uuid ++ "@h:443" ++ x ++ "&security=tls&mode=stream-up", "h", 443));
+
+    // TrustTunnel: TLS with the hostname as SNI, its own HTTP/2 inside
+    const tt = try outboundFromLink("tt://?AQFoBQF1BgFwAgVoOjQ0Mw", "h", 443);
+    try t.expectEqualStrings("h", tt.via().?.tls.?.server_name.slice());
+    try t.expect(tt.via().?.transport.* == .raw and tt.via().?.reality == null);
+    try t.expect(tt.sameServer(&(try outboundFromLink("tt://?AQFoBQF1BgFw", "h", 443))));
+    try t.expectError(error.BadPassword, outboundFromLink("tt://?AQFoBQF1", "h", 443));
+    try t.expectError(error.BadLink, outboundFromLink("tt://?not-base64!", "h", 443));
 
     for ([_][]const u8{ "hysteria2://pw@h:443", "tuic://u:p@h:443", "wireguard://k@h:51820", "no link at all" }) |l|
         try t.expectError(error.UnsupportedProtocol, outboundFromLink(l, "h", 443));
