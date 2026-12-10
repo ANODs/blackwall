@@ -1,0 +1,1 @@
+TrustTunnel servers: tt:// links work alone and inside a subscription, TCP and UDP both. When a server refuses the password, the reserve takes over.
