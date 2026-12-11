@@ -81,6 +81,8 @@ pub const Result = union(enum) {
     ru_list: ?[]u8,
     update_staged: std.SemanticVersion,
     update_failed: std.SemanticVersion,
+    /// the answer to "Check" in the settings
+    update_checked: updater.Checked,
     link: link_mod.Event,
     conflicts: []Conflict,
     conflict_stop: ?conflicts_mod.StopError,
@@ -398,8 +400,9 @@ fn drainResults() void {
             defer if (body) |b| gpa.free(b);
             if (body) |b| applyList(b);
         },
-        .update_staged => |v| updater.staged = v,
+        .update_staged => |v| updater.onStaged(v),
         .update_failed => |v| updater.failed(v),
+        .update_checked => |c| updater.checked(c),
         .link => |ev| onLink(ev),
         .conflicts => |list| onConflicts(list),
         .conflict_stop => |err| onConflictStop(err),

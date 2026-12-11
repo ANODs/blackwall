@@ -1,7 +1,8 @@
 //! The window's side of automatic updates: what was left by the previous
 //! run is finished or undone at start, a background thread checks for a
 //! release and stages it, and the frame loop swaps it in at a quiet moment
-//! (update.zig does the checking, the verifying and the swapping).
+//! (update.zig does the checking, the verifying and the swapping). A check
+//! asked for in the settings runs at once on a thread of its own.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -52,6 +53,31 @@ var update_failed_shown = false;
 
 /// rolled-back version from `resume`, never offered again
 var update_skip: ?std.SemanticVersion = null;
+
+/// One check and one staging at a time, whichever thread asked.
+var stage_mutex: Io.Mutex = .init;
+/// a release is staged: neither thread fetches another
+var stage_done: std.atomic.Value(bool) = .init(false);
+
+/// The check asked for in the settings, as the window shows it (window
+/// thread only).
+pub const Manual = union(enum) {
+    idle,
+    checking,
+    latest,
+    no_answer,
+    /// newer, but this copy cannot install it (not laid out as a release)
+    found: std.SemanticVersion,
+    /// staged; the window swaps it in at the next quiet moment
+    installing: std.SemanticVersion,
+};
+pub var manual: Manual = .idle;
+/// a release staged after a check asked for by hand installs even with
+/// automatic updates off
+var install_asked = false;
+
+/// What a check asked for by hand found, for `Manual`.
+pub const Checked = union(enum) { latest, no_answer, found: std.SemanticVersion, staged, failed };
 
 /// Finishes or undoes an install from the previous run. Silent for builds
 /// not installed from a release.
@@ -105,7 +131,80 @@ pub fn frame(now: i128) void {
     // every floating window (dialog, menu) is a subwindow above the main one
     const calm = app.win.subwindows.stack.items.len <= 1;
     // screenshot mode (`persist` off) never replaces the app
-    if (staged) |v| if (app.state.settings.auto_update and app.persist and calm) installStaged(v);
+    if (staged) |v| if ((app.state.settings.auto_update or install_asked) and app.persist and calm) installStaged(v);
+}
+
+/// "Check" in the settings: asks GitHub now. A newer release is fetched
+/// and installed as an automatic update would be; a copy that cannot
+/// install itself only says which version is out.
+pub fn checkNow() void {
+    if (!built or manual == .checking) return;
+    if (staged) |v| {
+        install_asked = true;
+        manual = .{ .installing = v };
+        return;
+    }
+    manual = .checking;
+    const t = std.Thread.spawn(.{}, manualThread, .{ update_install, update_skip }) catch {
+        manual = .no_answer;
+        return;
+    };
+    t.detach();
+}
+
+/// The answer to `checkNow`, on the window thread.
+pub fn checked(c: Checked) void {
+    switch (c) {
+        .latest => manual = .latest,
+        .no_answer => manual = .no_answer,
+        .found => |v| manual = .{ .found = v },
+        // `onStaged` came first and said so
+        .staged => {},
+        // the failure has a notice of its own
+        .failed => if (manual == .checking) {
+            manual = .idle;
+        },
+    }
+}
+
+/// A release is staged (by either thread).
+pub fn onStaged(v: std.SemanticVersion) void {
+    staged = v;
+    if (manual == .checking) {
+        install_asked = true;
+        manual = .{ .installing = v };
+    }
+}
+
+fn manualThread(install: ?update.Install, skip: ?std.SemanticVersion) void {
+    app.pushResult(.{
+        .update_checked = if (install) |inst| blk: {
+            stage_mutex.lockUncancelable(app.io);
+            defer stage_mutex.unlock(app.io);
+            // the background thread got there first: its result is on the way
+            if (stage_done.load(.acquire)) break :blk .staged;
+            break :blk switch (stageUpdate(inst, skip)) {
+                .staged => .staged,
+                .latest => .latest,
+                .failed => .failed,
+                .no_answer => .no_answer,
+            };
+        } else checkOnly(skip),
+    });
+}
+
+/// For a copy that cannot install itself: only whether a newer one is out.
+fn checkOnly(skip: ?std.SemanticVersion) Checked {
+    var arena: std.heap.ArenaAllocator = .init(app.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var client: std.http.Client = .{ .allocator = a, .io = app.io };
+    defer client.deinit();
+    const found = (update.check(a, &client, update_cfg, skip) catch |err| {
+        std.log.info("update: check failed: {t}", .{err});
+        return .no_answer;
+    }) orelse return .latest;
+    return .{ .found = found.version };
 }
 
 pub fn confirm() void {
@@ -171,12 +270,19 @@ fn updateThread(inst: update.Install, skip: ?std.SemanticVersion) void {
     var next_check: i64 = 0;
     var retry_s: i64 = update_retry_first_s;
     while (true) : (app.io.sleep(.fromSeconds(15), .awake) catch return) {
+        if (stage_done.load(.acquire)) return;
         if (!update_enabled.load(.monotonic)) continue;
         const now = Io.Clock.boot.now(app.io).toSeconds();
         if (now < next_check) continue;
-        switch (stageUpdate(inst, skip)) {
+        const outcome = blk: {
+            stage_mutex.lockUncancelable(app.io);
+            defer stage_mutex.unlock(app.io);
+            if (stage_done.load(.acquire)) return;
+            break :blk stageUpdate(inst, skip);
+        };
+        switch (outcome) {
             .staged => return,
-            .answered => {
+            .latest, .failed => {
                 next_check = now + update_interval_s;
                 retry_s = update_retry_first_s;
             },
@@ -188,10 +294,11 @@ fn updateThread(inst: update.Install, skip: ?std.SemanticVersion) void {
     }
 }
 
-const Outcome = enum { staged, answered, no_answer };
+const Outcome = enum { staged, latest, failed, no_answer };
 
-/// Check, download, verify, unpack. Network trouble is only logged and
-/// reported as `no_answer`, so the thread asks again soon.
+/// Check, download, verify, unpack, under `stage_mutex`. Network trouble
+/// is only logged and reported as `no_answer`, so the thread asks again
+/// soon.
 fn stageUpdate(inst: update.Install, skip: ?std.SemanticVersion) Outcome {
     var arena: std.heap.ArenaAllocator = .init(app.gpa);
     defer arena.deinit();
@@ -201,7 +308,7 @@ fn stageUpdate(inst: update.Install, skip: ?std.SemanticVersion) Outcome {
     const found = (update.check(a, &client, update_cfg, skip) catch |err| {
         std.log.info("update: check failed: {t}", .{err});
         return .no_answer;
-    }) orelse return .answered;
+    }) orelse return .latest;
     const asset = update.download(a, &client, update_cfg, found) catch |err| {
         std.log.warn("update: {s} not downloaded: {t}", .{ found.asset, err });
         return .no_answer;
@@ -210,8 +317,9 @@ fn stageUpdate(inst: update.Install, skip: ?std.SemanticVersion) Outcome {
         std.log.err("update: {s} not unpacked: {t}", .{ found.asset, err });
         app.pushResult(.{ .update_failed = found.version });
         // a broken release is not fetched again every few minutes
-        return .answered;
+        return .failed;
     };
+    stage_done.store(true, .release);
     app.pushResult(.{ .update_staged = found.version });
     return .staged;
 }

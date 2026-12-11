@@ -102,9 +102,29 @@ pub fn show() void {
 
     section(@src(), tr.sec_about);
     {
+        const updater = @import("../../app/updater.zig");
         var r = row(@src(), tr.version, null);
         defer r.deinit();
-        w.text(@src(), build_options.version, th.mono(12), th.text2, .{});
+        var vbuf: [32]u8 = undefined;
+        var buf: [64]u8 = undefined;
+        const status: ?[]const u8 = switch (updater.manual) {
+            .idle => null,
+            .checking => tr.update_checking,
+            .latest => tr.update_latest,
+            .no_answer => tr.update_no_answer,
+            .found => |v| std.fmt.bufPrint(&buf, tr.update_found, .{std.fmt.bufPrint(&vbuf, "{f}", .{v}) catch ""}) catch null,
+            .installing => |v| std.fmt.bufPrint(&buf, tr.update_installing, .{std.fmt.bufPrint(&vbuf, "{f}", .{v}) catch ""}) catch null,
+        };
+        if (status) |t| {
+            w.text(@src(), t, th.body(12), th.text3, .{ .gravity_y = 0.5 });
+            w.gap(@src(), 12, 0);
+        }
+        w.text(@src(), build_options.version, th.mono(12), th.text2, .{ .gravity_y = 0.5 });
+        // builds made without a release repository have nothing to ask
+        if (updater.built and updater.manual != .checking and updater.manual != .installing) {
+            w.gap(@src(), 16, 0);
+            if (w.quietButton(@src(), tr.update_check, .{ .gravity_y = 0.5 })) updater.checkNow();
+        }
     }
     {
         var r = row(@src(), tr.report, tr.report_desc);
