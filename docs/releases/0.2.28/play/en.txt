@@ -1,0 +1,1 @@
+Stability fixes. On computers, Settings has a button that checks for a new version at once.
