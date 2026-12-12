@@ -466,7 +466,11 @@ function drawGraph(phase) {
 
 /* ---------- the wall ---------- */
 const cv = $('#wall'), c = cv.getContext('2d');
-let W = 0, H = 0, wallY = 0, winTop = 0, cx = 0, gap = 52, lines = [], streams = [], open = 0, t0 = 0;
+// gradient fills and strokes are slow in Firefox, so they are drawn once per layout and copied:
+// one column of the wall's gradient, the faint lines, and what the VPN lines gain when open
+const layer = () => { const e = d.createElement('canvas'); return [e, e.getContext('2d')]; };
+const [col, cl] = layer(), [faint, fx] = layer(), [faintVpn, vx] = layer();
+let W = 0, H = 0, wallY = 0, winTop = 0, cx = 0, gap = 52, lines = [], streams = [], open = 0, t0 = 0, dpr = 1;
 
 function offset(el) {
   let x = 0, y = 0;
@@ -474,7 +478,7 @@ function offset(el) {
   return [x, y];
 }
 function layout() {
-  const dpr = Math.min(devicePixelRatio || 1, 2);
+  dpr = Math.min(devicePixelRatio || 1, 2);
   W = hero.clientWidth; H = hero.clientHeight;
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -490,6 +494,13 @@ function layout() {
     lines.push({ x: Math.round(x), d: Math.abs(x - cx), edge: clamp(Math.min(x, W - x) / 140, 0, 1) });
   }
   buildStreams(small);
+  col.width = 1; col.height = cv.height;
+  const body = cl.createLinearGradient(0, wallY * dpr, 0, H * dpr);
+  body.addColorStop(0, 'rgba(48,48,54,1)');
+  body.addColorStop(0.45, 'rgba(48,48,54,.5)');
+  body.addColorStop(1, 'rgba(48,48,54,0)');
+  cl.fillStyle = body; cl.fillRect(0, 0, 1, col.height);
+  drawFaint();
 }
 
 /* Streams: curved lines that carry light towards the wall. Those routed through the VPN
@@ -575,6 +586,41 @@ function lit(st, from, to, rgb, alpha, width) {
   c.stroke();
 }
 
+// the lines are stroked flat and faded top and bottom afterwards, by one fill per layer
+function drawFaint() {
+  const fade = fx.createLinearGradient(0, 0, 0, H);
+  fade.addColorStop(0, 'rgba(0,0,0,0)');
+  fade.addColorStop(clamp(170 / H, 0, 0.5), '#000');
+  fade.addColorStop(clamp(wallY / H, 0.5, 0.99), '#000');
+  fade.addColorStop(1, 'rgba(0,0,0,0)');
+  const white = '#F2F2F3', grey = '#6A6A73';
+  for (const [e, x] of [[faint, fx], [faintVpn, vx]]) {
+    e.width = cv.width; e.height = cv.height;
+    x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    x.lineWidth = 1; x.lineCap = 'butt'; x.lineJoin = 'round';
+  }
+  const path = (x, pts, from, to) => {
+    x.beginPath(); x.moveTo(pts[from][0], pts[from][1]);
+    for (let i = from + 1; i <= to; i++) x.lineTo(pts[i][0], pts[i][1]);
+    x.stroke();
+  };
+  vx.strokeStyle = white;
+  for (const st of streams) {
+    const vpn = st.type === 'vpn', last = vpn ? st.pts.length - 2 : st.pts.length - 1;
+    fx.strokeStyle = st.type === 'direct' ? grey : white;
+    fx.globalAlpha = vpn ? 0.035 : st.type === 'direct' ? 0.1 : 0.03;
+    path(fx, st.pts, 0, last);
+    if (vpn) {
+      vx.globalAlpha = 0.05; path(vx, st.pts, 0, last);
+      vx.globalAlpha = 0.2; path(vx, st.pts, last, last + 1);
+    }
+  }
+  for (const x of [fx, vx]) {
+    x.globalAlpha = 1; x.globalCompositeOperation = 'destination-in';
+    x.fillStyle = fade; x.fillRect(0, 0, W, H);
+  }
+}
+
 function drawWall(now, dt) {
   const t = (now - t0) / 1000;
   open += ((st.on ? 1 : 0) - open) * Math.min(1, dt * 5);
@@ -588,10 +634,6 @@ function drawWall(now, dt) {
     c.fillStyle = gl; c.fillRect(cx - 170, wallY - 150, 340, 340);
   }
 
-  const body = c.createLinearGradient(0, wallY, 0, H);
-  body.addColorStop(0, 'rgba(48,48,54,1)');
-  body.addColorStop(0.45, 'rgba(48,48,54,.5)');
-  body.addColorStop(1, 'rgba(48,48,54,0)');
   const strip = winTop - wallY + 2;
   for (const l of lines) {
     const grow = reduce ? 1 : ease(clamp((t - Math.min(0.6, l.d / W * 1.3)) / 0.9, 0, 1));
@@ -600,7 +642,7 @@ function drawWall(now, dt) {
     const sink = l.d < gap ? ease(clamp(open * 1.6 - l.d / gap * 0.6, 0, 1)) : 0;
     const top = H - (H - wallY) * grow + strip * sink;
     c.globalAlpha = l.edge;
-    c.fillStyle = body; c.fillRect(l.x, top, 1, H - top);
+    if (top < H) c.drawImage(col, 0, top * dpr, 1, (H - top) * dpr, l.x, top, 1, H - top);
     if (!sink) { c.fillStyle = '#6A6A73'; c.fillRect(l.x, top, 1, 5); }
     const near = l.d - gap;
     if (open > 0.01 && near >= 0 && near < 30) {
@@ -614,29 +656,9 @@ function drawWall(now, dt) {
   c.lineCap = 'butt'; c.lineJoin = 'round';
 
   // the lines themselves, faint
-  const fade = rgb => {
-    const gr = c.createLinearGradient(0, 0, 0, H);
-    gr.addColorStop(0, 'rgba(' + rgb + ',0)');
-    gr.addColorStop(clamp(170 / H, 0, 0.5), 'rgba(' + rgb + ',1)');
-    gr.addColorStop(clamp(wallY / H, 0.5, 0.99), 'rgba(' + rgb + ',1)');
-    gr.addColorStop(1, 'rgba(' + rgb + ',0)');
-    return gr;
-  };
-  const white = fade('242,242,243'), grey = fade('106,106,115');
-  c.lineWidth = 1;
-  for (const st of streams) {
-    const vpn = st.type === 'vpn';
-    c.strokeStyle = st.type === 'direct' ? grey : white;
-    c.globalAlpha = shown * (vpn ? 0.035 + 0.05 * open : st.type === 'direct' ? 0.1 : 0.03);
-    c.beginPath();
-    const last = vpn ? st.pts.length - 2 : st.pts.length - 1;
-    for (let i = 0; i <= last; i++) i ? c.lineTo(st.pts[i][0], st.pts[i][1]) : c.moveTo(st.pts[0][0], st.pts[0][1]);
-    c.stroke();
-    if (vpn && open > 0.01) {
-      c.globalAlpha = shown * 0.2 * open;
-      c.beginPath(); c.moveTo(st.pts[last][0], st.pts[last][1]); c.lineTo(st.pts[last + 1][0], st.pts[last + 1][1]); c.stroke();
-    }
-  }
+  c.globalAlpha = shown;
+  c.drawImage(faint, 0, 0, W, H);
+  if (open > 0.01) { c.globalAlpha = shown * open; c.drawImage(faintVpn, 0, 0, W, H); }
   c.globalAlpha = 1;
   if (reduce) return;
 
@@ -681,7 +703,10 @@ function sync() {
 }
 if ('IntersectionObserver' in window) new IntersectionObserver(es => { visible = es[0].isIntersecting; sync(); }).observe(hero);
 d.addEventListener('visibilitychange', sync);
-if ('ResizeObserver' in window) new ResizeObserver(() => { layout(); if (reduce) frame(performance.now()); }).observe(hero);
+if ('ResizeObserver' in window) new ResizeObserver(() => {
+  if (hero.clientWidth === W && hero.clientHeight === H) return;
+  layout(); if (reduce) frame(performance.now());
+}).observe(hero);
 else addEventListener('resize', layout);
 
 t0 = performance.now();
