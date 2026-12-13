@@ -470,7 +470,7 @@ const cv = $('#wall'), c = cv.getContext('2d');
 // one column of the wall's gradient, the faint lines, and what the VPN lines gain when open
 const layer = () => { const e = d.createElement('canvas'); return [e, e.getContext('2d')]; };
 const [col, cl] = layer(), [faint, fx] = layer(), [faintVpn, vx] = layer();
-let W = 0, H = 0, wallY = 0, winTop = 0, cx = 0, gap = 52, lines = [], streams = [], open = 0, t0 = 0, dpr = 1;
+let W = 0, H = 0, wallY = 0, winTop = 0, cx = 0, gap = 52, lines = [], streams = [], open = 0, t0 = 0, dpr = 1, wall = null;
 
 function offset(el) {
   let x = 0, y = 0;
@@ -482,6 +482,7 @@ function layout() {
   W = hero.clientWidth; H = hero.clientHeight;
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (!cv.width || !cv.height) return;   // an empty canvas can be neither a pattern nor an image to draw
   const small = W < 640;
   const pw = offset(power);
   winTop = offset(demo)[1];
@@ -500,6 +501,9 @@ function layout() {
   body.addColorStop(0.45, 'rgba(48,48,54,.5)');
   body.addColorStop(1, 'rgba(48,48,54,0)');
   cl.fillStyle = body; cl.fillRect(0, 0, 1, col.height);
+  // as a pattern, one column pixel to one canvas pixel: a line keeps the soft edges fillRect gives it
+  wall = c.createPattern(col, 'repeat');
+  wall.setTransform({ a: 1 / dpr, d: 1 / dpr });
   drawFaint();
 }
 
@@ -642,7 +646,7 @@ function drawWall(now, dt) {
     const sink = l.d < gap ? ease(clamp(open * 1.6 - l.d / gap * 0.6, 0, 1)) : 0;
     const top = H - (H - wallY) * grow + strip * sink;
     c.globalAlpha = l.edge;
-    if (top < H) c.drawImage(col, 0, top * dpr, 1, (H - top) * dpr, l.x, top, 1, H - top);
+    c.fillStyle = wall; c.fillRect(l.x, top, 1, H - top);
     if (!sink) { c.fillStyle = '#6A6A73'; c.fillRect(l.x, top, 1, 5); }
     const near = l.d - gap;
     if (open > 0.01 && near >= 0 && near < 30) {
