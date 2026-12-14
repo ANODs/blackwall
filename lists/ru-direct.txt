@@ -40,6 +40,7 @@ adygtelecom.com
 ahilesva.info
 alefbank.com
 alfa.me
+alfabank.sale
 alfabank.st
 algoritmika.org
 amt-insurance.com
@@ -172,6 +173,8 @@ eadaily.info
 eadaily.net
 eadaily.org
 eaptechka.online
+edna.id
+edna.io
 edu22.info
 egov.kz
 eligens.cl
@@ -392,6 +395,7 @@ krisha.kz
 ktalk.host
 ktech.team
 kufar.by
+kvantora.ai
 lenta.com
 lenta.tech
 lesta.pw
@@ -435,7 +439,6 @@ mradx.net
 mts-ws.net
 mts.by
 murom.info
-mvideo.edna.io
 mvk.com
 my-manager-account.com
 my.com
@@ -699,10 +702,12 @@ tinkoff-group.com
 tinkoff.ai
 tinkoffmobile.com
 tips.tips
+tiwi.pro
 tochka-tech.com
 tochka.com
 tok.media
 tokenator.top
+tomyo.app
 trbcdn.net
 turbopages.org
 tvoyodbo.online
