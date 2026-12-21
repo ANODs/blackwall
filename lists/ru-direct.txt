@@ -13,6 +13,7 @@ xn--d1acj3b
 xn--p1acf
 xn--p1ai
 yandex
+1440.space
 1917live.red
 24h.tv
 2gis.ae
@@ -311,6 +312,7 @@ icqtoday.com
 icqtutor.com
 icqvideo.com
 ideco.dev
+imob.is
 it-territory.com
 ivi.tv
 ivicdn.tv
@@ -696,6 +698,7 @@ tildacdn.com
 tildacdn.net
 timeweb.cloud
 timeweb.com
+timeweb.org
 timeweb.tech
 timewebcloud.kz
 tinkoff-group.com
@@ -711,6 +714,7 @@ tomyo.app
 trbcdn.net
 turbopages.org
 tvoyodbo.online
+twc1.net
 ubs.com
 ucoz.ae
 ucoz.club
@@ -788,6 +792,7 @@ vkuservideo.net
 vkworkspace.kz
 vmailru.net
 volganet.net
+volna.top
 vscale.blog
 vscale.io
 vtb-direct.com
