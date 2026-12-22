@@ -23,6 +23,7 @@ const ws = @import("ws.zig");
 const httpupgrade = @import("httpupgrade.zig");
 const grpc = @import("grpc.zig");
 const xhttp = @import("xhttp.zig");
+pub const mux = @import("mux.zig");
 const trojan = @import("trojan.zig");
 const shadowsocks = @import("shadowsocks.zig");
 const vmess = @import("vmess.zig");
@@ -239,6 +240,18 @@ pub const Upstream = struct {
     /// Why the last attempt to dial failed. The meters get it only when
     /// `Flow.dial` gives up: a redial that works is no fault to report.
     fault: Fault = .none,
+    /// how long the TCP handshake took
+    connect_ms: i64 = 0,
+
+    /// As `net.Stream.shutdown`, for a flow that may be a stream on a
+    /// shared connection: that one is given up alone.
+    pub fn shutdown(u: *Upstream, io: Io, how: net.ShutdownHow) !void {
+        if (u.layer) |l| switch (l.transport) {
+            .mux => |c| return c.close(),
+            else => {},
+        };
+        return u.stream.shutdown(io, how);
+    }
 
     /// The download ended badly while the upload may still be running:
     /// make sure the upload notices. Over HTTP/2 it may be waiting for
@@ -246,7 +259,7 @@ pub const Upstream = struct {
     /// delivered, and would wait forever.
     fn abandon(u: *Upstream, io: Io) void {
         if (u.layer) |l| l.goodbye();
-        u.stream.shutdown(io, .both) catch {};
+        u.shutdown(io, .both) catch {};
     }
 
     /// How long the server may stay silent after the upload ended.
@@ -257,9 +270,11 @@ pub const Upstream = struct {
 
     pub fn close(u: *Upstream, io: Io) void {
         if (u.layer) |l| {
-            l.goodbye();
+            const shared = l.transport == .mux;
+            if (shared) l.transport.mux.release() else l.goodbye();
             l.destroy();
             u.layer = null;
+            if (shared) return;
         }
         u.stream.close(io);
     }
@@ -343,6 +358,7 @@ pub const Upstream = struct {
         const l = u.layer orelse return error.NoLayer;
         switch (l.transport) {
             .tt => |c| try c.connect(&ob.trusttunnel, to, agent),
+            .mux => |c| try c.connect(&ob.trusttunnel, to, agent),
             else => return error.NoLayer,
         }
     }
@@ -366,6 +382,7 @@ pub const Upstream = struct {
                 .grpc => |c| return c.closeWrite() catch {},
                 .xhttp => |c| return c.closeWrite() catch {},
                 .tt => |c| return c.closeWrite() catch {},
+                .mux => |c| return c.closeWrite() catch {},
                 // a byte stream on the records: only this thread writes them
                 .none, .httpupgrade => if (u.tls) u.rw.closeNotify() catch {},
             }
@@ -407,6 +424,10 @@ pub const Upstream = struct {
             .xhttp => |c| if (c.read_err) |e| if (e == error.XhttpRejected) {
                 u.layer_status = c.status;
                 return e;
+            },
+            .mux => |c| if (c.read_err) |e| if (e == error.Rejected and (!c.tunnel or c.status / 100 == 4)) {
+                u.layer_status = c.status;
+                return if (c.tunnel) error.TtAuthFailed else error.XhttpRejected;
             },
             // another status is a destination the server could not reach
             .tt => |c| if (c.read_err) |e| if (e == error.TtAuthFailed) {
@@ -545,6 +566,8 @@ const Layer = struct {
         xhttp: *xhttp.Conn,
         /// TrustTunnel's CONNECT stream
         tt: *trusttunnel.Conn,
+        /// a stream on a connection shared with other flows
+        mux: *mux.Stream,
     } = .none,
     cipher: union(enum) {
         none,
@@ -664,6 +687,10 @@ pub const Flow = struct {
     meters: [3]?*Meter = .{ null, null, null },
     /// set when whoever runs the flows shuts down: flows end at once
     stop: ?*const std.atomic.Value(bool) = null,
+    /// connections shared with other flows, for the transports that can.
+    /// Without it the flow dials one of its own, as every check of a
+    /// server must: it is a fresh connection that is being asked about.
+    mux: ?*mux.Pool = null,
 
     pub fn up(f: *const Flow, n: usize) void {
         for (f.meters) |m| if (m) |mm| {
@@ -863,7 +890,7 @@ pub const Flow = struct {
     /// a shutdown would wait for them): once nothing has come for
     /// `linger_ms`, or the owner of the flows is stopping, the connection
     /// is closed, which ends the thread reading it.
-    fn linger(f: *const Flow, bk: *Back, upstream: net.Stream, limit_ms: u32) void {
+    fn linger(f: *const Flow, bk: *Back, upstream: anytype, limit_ms: u32) void {
         var seen = bk.chunks.load(.monotonic);
         var quiet_ms: u32 = 0;
         bk.mutex.lockUncancelable(f.io);
@@ -909,7 +936,8 @@ pub const Flow = struct {
         while (true) : (attempt += 1) {
             // set by the reader, which a dial that fails to connect never makes
             u.ur.os_status = 0;
-            f.dialInner(ob, &v, u) catch |err| {
+            const shared = f.mux != null and (v.transport.* == .xhttp or ob.* == .trusttunnel);
+            (if (shared) f.openShared(ob, &v, u) else f.dialInner(ob, &v, u)) catch |err| {
                 if (attempt < redial_attempts and redialable(err, u.layer_status) and f.pause(wait_ms)) {
                     wait_ms *= 2;
                     continue;
@@ -939,15 +967,47 @@ pub const Flow = struct {
     }
 
     fn dialInner(f: *const Flow, ob: *const Outbound, v: *const Via, u: *Upstream) !void {
+        try f.secure(ob, v, u);
+        errdefer u.stream.close(f.io);
+        try f.openLayer(ob, v, u);
+    }
+
+    /// A stream on a connection shared with other flows; it is dialed here
+    /// when there is none with room.
+    fn openShared(f: *const Flow, ob: *const Outbound, v: *const Via, u: *Upstream) !void {
+        u.layer = null;
+        u.layer_status = 0;
+        u.fault = .none;
+        u.tls = false;
+        var p = Plan.of(ob, v, false).?;
+        const tt = ob.* == .trusttunnel;
+        p.state = p.state - (if (tt) Plan.room(trusttunnel.Conn) else Plan.room(xhttp.Conn)) + Plan.room(mux.Stream);
+        const l = try Layer.create(p);
+        errdefer l.destroy();
+        const c = l.make(mux.Stream);
+        const rb = l.take(p.tr);
+        const wb = l.take(p.tw);
+        if (tt) try f.mux.?.take(f, ob, v, u, c, rb, wb) else try f.mux.?.open(f, ob, v, u, c, rb, wb, xhttpOptions(&v.transport.xhttp, v));
+        l.transport = .{ .mux = c };
+        l.r = c.reader();
+        l.w = c.writer();
+        u.layer = l;
+    }
+
+    /// Connect to the server and run the TLS or REALITY handshake if it
+    /// has one.
+    pub fn secure(f: *const Flow, ob: *const Outbound, v: *const Via, u: *Upstream) !void {
         const io = f.io;
         u.layer = null;
         u.layer_status = 0;
         u.fault = .none;
+        const t0 = Io.Clock.awake.now(io).toMilliseconds();
         u.stream = f.dialer.connect(io, v.host, v.port) catch |err| {
             u.fault = .unreachable_server;
             return err;
         };
         errdefer u.stream.close(io);
+        u.connect_ms = Io.Clock.awake.now(io).toMilliseconds() - t0;
         u.ur = .init(u.stream.socket.handle, io, &u.urb);
         // the handshakes below must finish in time; data may idle forever
         u.ur.setDeadline(handshake_timeout_ms);
@@ -984,8 +1044,6 @@ pub const Flow = struct {
                 return error.TtNoHttp2;
             }
         }
-
-        try f.openLayer(ob, v, u);
     }
 
     /// What runs inside the stream, if anything does. A function of its
@@ -1096,7 +1154,6 @@ pub const Flow = struct {
             return err;
         };
         defer conn.close(io);
-        const upstream = conn.stream;
         const ur = &conn.ur;
         const uw = &conn.uw;
         const rr = &conn.rr;
@@ -1125,9 +1182,9 @@ pub const Flow = struct {
         const tls_w: ?*tls13.RecordWriter = if (conn.tls and t_w == null) rw else null;
         if (f.uplink(v, local, t_w orelse &uw.interface, tls_w, &traffic, target)) {
             conn.endUpload(io);
-            f.linger(&bk, upstream, conn.lingerMs());
+            f.linger(&bk, &conn, conn.lingerMs());
         } else |_| {
-            upstream.shutdown(io, .both) catch {};
+            conn.shutdown(io, .both) catch {};
         }
         back.join();
     }
@@ -1154,9 +1211,9 @@ pub const Flow = struct {
         const back = try std.Thread.spawn(.{ .stack_size = sys.stackSize(128 * 1024) }, StreamBack.run, .{&sb});
         if (f.uplinkStream(ob, &conn, local, target)) {
             conn.endUpload(io);
-            f.linger(&bk, conn.stream, conn.lingerMs());
+            f.linger(&bk, &conn, conn.lingerMs());
         } else |_| {
-            conn.stream.shutdown(io, .both) catch {};
+            conn.shutdown(io, .both) catch {};
         }
         back.join();
     }

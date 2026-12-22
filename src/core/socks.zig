@@ -28,6 +28,9 @@ pub const Proxy = struct {
     /// names that go direct whatever the outbound (the Russian list); the
     /// owner keeps it alive while the proxy runs
     direct: ?*const rulist.Set = null,
+    /// connections to a server shared by the flows; the owner ends it after
+    /// `stop`
+    mux: ?*proxy.mux.Pool = null,
 
     server: ?net.Server = null,
     running: std.atomic.Value(bool) = .init(false),
@@ -118,7 +121,7 @@ pub const Proxy = struct {
         var cw = client.writer(io, &cwb);
         var local: Local = .{ .r = &cr.interface, .w = &cw.interface, .end = .{ .socks = client } };
         const target = try socksRequest(local.r, local.w);
-        const flow: Flow = .{ .io = io, .dialer = p.dialer, .meters = .{ &p.meter, p.extra, null }, .stop = &p.stopping };
+        const flow: Flow = .{ .io = io, .dialer = p.dialer, .meters = .{ &p.meter, p.extra, null }, .stop = &p.stopping, .mux = p.mux };
         // through a server, except the listed sites (blocked stays blocked)
         const via_server = switch (snap.outbound) {
             .direct, .block, .dpi => false,

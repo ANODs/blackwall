@@ -94,6 +94,8 @@ pub const Mark = struct {
 pub const Group = struct {
     io: Io,
     dialer: proxy.Dialer = .{},
+    /// the connections the flows share: a recovery has them made anew
+    mux: ?*proxy.mux.Pool = null,
     mutex: Io.Mutex = .init,
     members: [max_members]proxy.Snapshot = undefined,
     len: usize = 0,
@@ -503,6 +505,7 @@ pub const Group = struct {
             _ = g.learn(active, &cur_ob, again);
             if (again.carries) {
                 log.info("{s} answers again after a fresh connection", .{name(&cur_ob)});
+                if (g.mux) |m| m.renew();
                 g.rounds = 0;
                 g.next_ms.store(g.nowMs() + settle_ms, .monotonic);
                 return;

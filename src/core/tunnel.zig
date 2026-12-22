@@ -131,6 +131,8 @@ pub const Tunnel = struct {
     apps_mutex: Io.Mutex = .init,
     apps: std.StringHashMapUnmanaged(*AppStats) = .empty,
 
+    /// connections to servers shared by the flows (mux.zig)
+    mux: proxy.mux.Pool,
     /// the main server and its reserve
     group: failover.Group,
     /// TCP flows carried by the group's server, to end them when it
@@ -165,10 +167,12 @@ pub const Tunnel = struct {
             .dialer = .{ .bind = opts.bind },
             .lookup = opts.lookup,
             .cfg_arena = .init(gpa),
+            .mux = .{ .io = io },
             .group = .{ .io = io },
         };
         t.dialer.resolver = &t.resolver;
         t.group.dialer = t.dialer;
+        t.group.mux = &t.mux;
         t.group.on_switch = .{ .ctx = t, .call = onSwitch };
         t.stack = try tcp.Stack.create(gpa, io, .{ .mtu = opts.mtu }, .{ .ctx = t, .write = writeOut }, .{ .ctx = t, .tcp = onTcp, .udp = onUdp });
         return t;
@@ -185,6 +189,7 @@ pub const Tunnel = struct {
             t.io.sleep(.fromMilliseconds(5), .awake) catch {};
             _ = t.stack.tick();
         }
+        t.mux.deinit();
         _ = t.stack.tick();
         t.stack.destroy();
         t.fake.deinit();
@@ -559,6 +564,7 @@ pub const Tunnel = struct {
             .dialer = t.dialer,
             .meters = .{ &t.meter, if (stats) |s| &s.meter else null, if (where.main) &mine else null },
             .stop = &t.stopping,
+            .mux = &t.mux,
         };
         const held = where.main and t.holdMain(conn);
         flow.run(&local, &target, &ob) catch {};
@@ -990,7 +996,7 @@ pub const Tunnel = struct {
 
         fn flow(x: *UdpSession) proxy.Flow {
             const t = x.tunnel;
-            return .{ .io = t.io, .dialer = t.dialer, .meters = .{ &t.meter, if (x.stats) |st| &st.meter else null, null }, .stop = &t.stopping };
+            return .{ .io = t.io, .dialer = t.dialer, .meters = .{ &t.meter, if (x.stats) |st| &st.meter else null, null }, .stop = &t.stopping, .mux = &t.mux };
         }
 
         fn uplink(x: *UdpSession) void {

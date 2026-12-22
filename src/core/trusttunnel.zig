@@ -8,8 +8,9 @@
 //! and password (`proxy-authorization: Basic`), and after a 200 the stream
 //! is the TCP connection both ways. UDP is one CONNECT to the pseudo-host
 //! `_udp2`, whose stream carries datagrams framed with both ends' addresses.
-//! The official client puts every flow on one connection; the server takes
-//! one connection per flow as well, which is how every protocol runs here.
+//! Flows share connections, as in the official client (mux.zig); the server
+//! takes one connection per flow as well (`Conn`), which is how a server is
+//! checked.
 //!
 //! A server may also check the ClientHello's random (its rules.toml): with
 //! an auth key it must be R || AES-128(HKDF-SHA256(key, salt R, "tls13
@@ -392,6 +393,16 @@ pub fn userAgent(comptime what: []const u8) []const u8 {
     return platform ++ " " ++ what;
 }
 
+/// The head of a CONNECT to `to`; `auth` holds one of its values.
+pub fn request(t: *const TrustTunnel, to: []const u8, agent: []const u8, auth: *[auth_max]u8) [4]h2.Field {
+    return .{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = to },
+        .{ .name = "user-agent", .value = agent },
+        .{ .name = "proxy-authorization", .value = t.authorization(auth) },
+    };
+}
+
 /// The authority of a CONNECT to `t`: "1.2.3.4:443", "[2001:db8::1]:443",
 /// "example.com:443".
 pub fn authority(buf: *[authority_max]u8, t: *const Target) []const u8 {
@@ -430,13 +441,7 @@ pub const Conn = struct {
     /// read.
     pub fn connect(c: *Conn, t: *const TrustTunnel, to: []const u8, agent: []const u8) Error!void {
         var ab: [auth_max]u8 = undefined;
-        const fields = [_]h2.Field{
-            .{ .name = ":method", .value = "CONNECT" },
-            .{ .name = ":authority", .value = to },
-            .{ .name = "user-agent", .value = agent },
-            .{ .name = "proxy-authorization", .value = t.authorization(&ab) },
-        };
-        try c.h2.start(&fields);
+        try c.h2.start(&request(t, to, agent, &ab));
     }
 
     pub fn reader(c: *Conn) *Io.Reader {

@@ -57,16 +57,16 @@ pub const Options = struct {
     window: u31 = 1 << 30,
 };
 
-const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Our SETTINGS_MAX_FRAME_SIZE: the default, as nothing is gained by more
 /// when payloads are streamed and not buffered.
-const max_frame = 16384;
+pub const max_frame = 16384;
 /// Header block bytes we accept across HEADERS and CONTINUATION frames.
 const max_block = 64 * 1024;
 const initial_window = 65535;
-const max_window = 0x7fff_ffff;
+pub const max_window = 0x7fff_ffff;
 
-const Type = enum(u8) {
+pub const Type = enum(u8) {
     data = 0,
     headers = 1,
     priority = 2,
@@ -80,23 +80,23 @@ const Type = enum(u8) {
     _,
 };
 
-const end_stream = 0x1;
-const ack = 0x1;
-const end_headers = 0x4;
-const padded = 0x8;
-const priority = 0x20;
+pub const end_stream = 0x1;
+pub const ack = 0x1;
+pub const end_headers = 0x4;
+pub const padded = 0x8;
+pub const priority = 0x20;
 
-const code_no_error = 0x0;
+pub const code_no_error = 0x0;
 const code_protocol = 0x1;
 const code_flow_control = 0x3;
 const code_frame_size = 0x6;
-const code_cancel = 0x8;
+pub const code_cancel = 0x8;
 const code_compression = 0x9;
 const code_calm = 0xb;
 
-const Header = struct { len: u32, type: Type, flags: u8, stream: u31 };
+pub const Header = struct { len: u32, type: Type, flags: u8, stream: u31 };
 
-fn writeHeader(w: *Io.Writer, len: usize, t: Type, flags: u8, stream: u31) Io.Writer.Error!void {
+pub fn writeHeader(w: *Io.Writer, len: usize, t: Type, flags: u8, stream: u31) Io.Writer.Error!void {
     var h: [9]u8 = undefined;
     std.mem.writeInt(u24, h[0..3], @intCast(len), .big);
     h[3] = @backingInt(t);
