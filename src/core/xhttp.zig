@@ -65,6 +65,25 @@ pub fn check(o: Options) Error!void {
     try build(o, .{ .rand = prng.random(), .now = 0, .longest = true }, &scratch, &head);
 }
 
+/// The request head alone, for a stream on a shared connection (mux.zig).
+/// Its strings point into it: it stays in place while they are used.
+pub const Request = struct {
+    scratch: [scratch_len]u8,
+    head: Head,
+
+    pub fn make(r: *Request, io: Io, o: Options) Error!void {
+        r.head = .{};
+        var seed: [8]u8 = undefined;
+        io.random(&seed);
+        var prng: std.Random.DefaultPrng = .init(std.mem.readInt(u64, &seed, .little));
+        try build(o, .{ .rand = prng.random(), .now = Io.Clock.real.now(io).toSeconds() }, &r.scratch, &r.head);
+    }
+
+    pub fn fields(r: *const Request) []const Field {
+        return r.head.slice();
+    }
+};
+
 pub const Conn = struct {
     h2: h2.Conn,
     body_in: Io.Reader,
@@ -86,13 +105,9 @@ pub const Conn = struct {
         };
         // h2 hands the body over unbuffered; `body_in` buffers it once
         x.h2.init(io, in, out, &.{}, write_buffer, .{});
-        var seed: [8]u8 = undefined;
-        io.random(&seed);
-        var prng: std.Random.DefaultPrng = .init(std.mem.readInt(u64, &seed, .little));
-        var scratch: [scratch_len]u8 = undefined;
-        var head: Head = .{};
-        try build(o, .{ .rand = prng.random(), .now = Io.Clock.real.now(io).toSeconds() }, &scratch, &head);
-        try x.h2.start(head.slice());
+        var req: Request = undefined;
+        try req.make(io, o);
+        try x.h2.start(req.fields());
     }
 
     /// The download. The first read waits for the response head and fails

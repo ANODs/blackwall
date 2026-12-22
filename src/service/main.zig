@@ -327,6 +327,8 @@ const Service = struct {
             if (s.t) |t| {
                 p.extra = &t.meter;
                 p.dialer = t.dialer;
+                // ends before the tunnel does (`shutdown`)
+                p.mux = &t.mux;
             }
             if (cfg.direct_names.len > 0) {
                 s.socks_direct = .{ .arena = .init(s.gpa), .set = .{} };

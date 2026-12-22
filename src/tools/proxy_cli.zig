@@ -82,6 +82,9 @@ pub fn main(init: std.process.Init) !void {
     }
     var proxy: core.proxy.Proxy = .{ .io = init.io };
     proxy.dialer = dialer;
+    // as the service does: XHTTP flows share connections
+    var shared: core.mux.Pool = .{ .io = init.io };
+    proxy.mux = &shared;
     if (args.len > 2 and std.mem.startsWith(u8, args[2], "dpi")) {
         // the DPI bypass route; "dpi:segments" fixes one way for every host
         proxy.setOutbound(.dpi);

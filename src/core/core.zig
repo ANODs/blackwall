@@ -14,6 +14,7 @@ pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
 pub const grpc = @import("grpc.zig");
 pub const xhttp = @import("xhttp.zig");
+pub const mux = @import("mux.zig");
 pub const trojan = @import("trojan.zig");
 pub const shadowsocks = @import("shadowsocks.zig");
 pub const vmess = @import("vmess.zig");
@@ -62,6 +63,7 @@ test {
     _ = h2;
     _ = grpc;
     _ = xhttp;
+    _ = mux;
     _ = trojan;
     _ = shadowsocks;
     _ = vmess;

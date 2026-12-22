@@ -401,7 +401,7 @@ pub const Conn = struct {
             c.tt_dns.mutex.unlock(c.io);
         }
         if (!c.connected.load(.acquire)) return;
-        if (c.kind != .shadowsocks) c.up.stream.shutdown(c.io, .both) catch {};
+        if (c.kind != .shadowsocks) c.up.shutdown(c.io, .both) catch {};
     }
 
     /// Free what `open` made, once no thread uses the connection.

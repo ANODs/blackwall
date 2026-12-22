@@ -182,6 +182,11 @@ protocol and is checked the same way, a datagram and a DNS query per protocol
 `tt://` and Xray JSON subscriptions. TrustTunnel has no Xray server to check against; it
 was checked by hand against a working TrustTunnel endpoint, TCP and UDP both.
 
+Over XHTTP and TrustTunnel many flows share one to four connections to the server, so a
+new one costs no handshake and a page that opens dozens at once is not dozens of
+connections on the way. With the other transports, Vision among them, each flow is a
+connection of its own.
+
 The TLS ClientHello follows Chrome's, the WebSocket and HTTPUpgrade requests match Xray's
 byte for byte, and server certificates are always verified. A server whose front answers
 the WebSocket or HTTPUpgrade request with 5xx (its backend away for a moment) is dialed
@@ -452,7 +457,7 @@ src/
     tunnel.zig             the TUN data plane: flows, routes, UDP
     ipstack/               TCP/IP stack, packets, DNS and fake addresses
     tls13.zig, vision.zig  TLS 1.3, REALITY, Vision
-    ws.zig, httpupgrade.zig, grpc.zig, xhttp.zig, h2.zig, hpack.zig, browser.zig
+    ws.zig, httpupgrade.zig, grpc.zig, xhttp.zig, h2.zig, hpack.zig, mux.zig, browser.zig
     trojan.zig, vmess.zig, shadowsocks.zig, trusttunnel.zig, xudp.zig, udp_out.zig
     dpi.zig, sni.zig       the DPI bypass route; names from a flow's first bytes
     failover.zig           the main server and its reserve
@@ -494,9 +499,9 @@ docs/                      Windows, Android, updates, privacy, release notes, sc
   Other UDP goes through every protocol (XUDP over VLESS and VMess, UDP associations over
   Trojan, Shadowsocks UDP, the UDP stream of TrustTunnel), except Shadowsocks 2022
   through a relay (identity headers), where it is dropped.
-- TrustTunnel goes over HTTP/2 even when its link asks for HTTP/3, with one connection
-  per flow. A `tt://` link that only names a subscription is not read.
-- XHTTP supports the stream-one mode.
+- TrustTunnel goes over HTTP/2 even when its link asks for HTTP/3. A `tt://` link that only names a subscription is not read.
+- XHTTP supports the stream-one mode. Its `xmux` settings are not read: BLACKWALL keeps
+  one to four connections to a server by rules of its own (`mux.zig`).
 - "DPI bypass" reshapes the TLS ClientHello of a direct connection (two records, two
   segments, or the first segment with TTL 1, whichever gets through for that host). It
   helps against filters that match the site's name; a site blocked by its address stays
