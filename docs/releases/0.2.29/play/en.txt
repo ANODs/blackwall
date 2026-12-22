@@ -1,0 +1,1 @@
+Pages open faster over XHTTP and TrustTunnel: requests share a few connections to the server. A connection that hangs is replaced within seconds.
