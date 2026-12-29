@@ -1,0 +1,1 @@
+The list of Russian sites is updated. On computers, the window no longer shows sample servers before a subscription is added.
