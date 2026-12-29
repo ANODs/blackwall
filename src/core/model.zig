@@ -286,7 +286,7 @@ pub const State = struct {
     domains: std.ArrayList(Domain) = .empty,
     settings: Settings = .{},
     next_id: u32 = 1,
-    /// true while the bundled sample data is shown (no real subscription yet)
+    /// true while the screenshots' sample data is shown (never to a user)
     demo: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) State {
@@ -512,6 +512,12 @@ pub const State = struct {
             .default, .direct, .dpi => {},
         };
         return false;
+    }
+
+    /// Whether the main route leads anywhere: without a server there is
+    /// nothing to connect to, and so nothing to hold the traffic for.
+    pub fn hasExit(s: *const State) bool {
+        return s.settings.default_route == .direct or s.servers.items.len > 0;
     }
 
     /// Resolve an app route to a concrete server (null for direct/dpi/block).
@@ -855,9 +861,8 @@ pub const State = struct {
         return false;
     }
 
-    /// Leave the sample data: it is shown only on a state with no
-    /// subscription, rule or site of the user's (src/app.zig), so every
-    /// one of those is the demo's.
+    /// Leave the sample data: it is loaded only into an empty state
+    /// (src/app.zig), so every subscription, rule and site is the demo's.
     pub fn clearDemo(s: *State) void {
         if (!s.demo) return;
         s.demo = false;
@@ -1018,6 +1023,20 @@ test "removing a key by hand: references go, and the last one takes its group" {
     s.removeServer(b);
     try std.testing.expectEqual(0, s.servers.items.len);
     try std.testing.expectEqual(null, s.subById(keys));
+}
+
+test "without a server only a direct main route leads anywhere" {
+    var s: State = .init(std.testing.allocator);
+    defer s.deinit();
+    try std.testing.expect(!s.hasExit());
+    s.settings.default_route = .direct;
+    try std.testing.expect(s.hasExit());
+    s.settings.default_route = .auto;
+    const sub_id = (try s.addSubscription("p", "https://example.invalid/sub")).id;
+    _ = try s.addServer(sub_id, .{ .name = "A", .host = "a.example", .port = 443, .protocol = .vless });
+    try std.testing.expect(s.hasExit());
+    s.removeSubscription(sub_id);
+    try std.testing.expect(!s.hasExit());
 }
 
 test "a chosen server that left the subscription stays until Disconnect" {

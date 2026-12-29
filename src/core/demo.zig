@@ -1,5 +1,5 @@
-//! Sample data shown until the user adds a real subscription, so the
-//! interface is not empty on first launch. Never persisted.
+//! Sample data for the screenshot mode (src/shots.zig), and for nothing
+//! else: a user never sees a server that is not theirs. Never persisted.
 
 const std = @import("std");
 const model = @import("model.zig");

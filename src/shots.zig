@@ -13,7 +13,7 @@ var step: usize = 0;
 var picture: ?dvui.Picture = null;
 
 const settle = 10;
-const Action = enum { none, off, click_route, rules, add_site, settings_1, settings_2, settings_3, settings_end, settings_advanced, open_add, add_keys };
+const Action = enum { none, off, click_route, rules, add_site, settings_1, settings_2, settings_3, settings_end, settings_advanced, open_add, add_keys, first_run };
 const plan = [_]struct { app.Screen, Action, []const u8 }{
     .{ .connect, .off, "1-connect-off" },
     .{ .connect, .none, "2-connect-on" },
@@ -31,6 +31,10 @@ const plan = [_]struct { app.Screen, Action, []const u8 }{
     .{ .settings, .settings_advanced, "7e-settings-advanced" },
     .{ .servers, .open_add, "8-add-dialog" },
     .{ .servers, .add_keys, "9-own-keys" },
+    .{ .connect, .first_run, "10-first-run" },
+    .{ .apps, .first_run, "10a-first-run-apps" },
+    .{ .servers, .first_run, "10b-first-run-servers" },
+    .{ .stats, .first_run, "10c-first-run-stats" },
 };
 
 const sample_keys =
@@ -93,6 +97,11 @@ pub fn before() bool {
             servers.show_add = false;
             app.addFromText(sample_keys) catch |err| std.log.err("add keys: {t}", .{err});
             roundTrip() catch |err| std.log.err("config round trip: {t}", .{err});
+        },
+        // the window as a new user finds it: nothing was added yet
+        .first_run => {
+            while (app.state.subs.items.len > 0) app.state.removeSubscription(app.state.subs.items[0].id);
+            app.notice_until_ns = 0;
         },
     };
     if (p[1] == .click_route) {

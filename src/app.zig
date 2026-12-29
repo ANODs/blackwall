@@ -130,9 +130,9 @@ pub fn init(w: *dvui.Window) !void {
     apps_platform.discover(io, &state, home_dir);
     refreshCarried();
 
-    // the sample data only where it replaces nothing of the user's: it sets
-    // routes and sites of its own, which leaving it clears
-    if (state.subs.items.len == 0 and state.domains.items.len == 0 and !state.hasRules()) {
+    // the sample data is for the screenshots alone: a user without a
+    // subscription sees no servers, and never a connection that is not one
+    if (!persist) {
         try core.demo.load(&state, tr.demo_sub);
         engine.simulate_traffic = true;
     } else {
@@ -261,12 +261,13 @@ fn writeConfig() bool {
 
 /// Whether the helper should hold all traffic from boot until the service
 /// is up. Only when this app is sure to come and take over: it starts at
-/// login, in TUN mode, and then either connects or guards.
+/// login, in TUN mode, and then either connects (with something to connect
+/// to) or guards.
 fn bootHoldWanted() bool {
     const s = &state.settings;
     if (state.demo or !persist or !link_mod.hold_supported) return false;
     if (!s.launch_at_login or s.tunnel_mode != .tun or s.kill_switch == .off) return false;
-    return s.auto_connect or (s.protect_when_off and state.hasProtectedApps());
+    return (s.auto_connect and state.hasExit()) or (s.protect_when_off and state.hasProtectedApps());
 }
 
 var boot_hold_sent: ?bool = null;
@@ -521,13 +522,6 @@ pub fn exportProfile() void {
 /// A profile from the clipboard replaces the routing.
 pub fn importProfile() void {
     const text = dvui.clipboardText();
-    if (state.demo) {
-        // tried on a copy first: the sample data stays if it is no profile
-        var trial: model.State = .init(gpa);
-        defer trial.deinit();
-        _ = core.profile.importJson(gpa, &trial, text) catch return notify(true, tr.profile_bad, .{});
-        leaveDemo();
-    }
     const n = core.profile.importJson(gpa, &state, text) catch |err| return switch (err) {
         error.NewerVersion => notify(true, tr.profile_newer, .{}),
         else => notify(true, tr.profile_bad, .{}),
@@ -537,7 +531,6 @@ pub fn importProfile() void {
 }
 
 pub fn resetProfile() void {
-    if (state.demo) leaveDemo();
     core.profile.reset(&state);
     notify(false, tr.profile_reset_done, .{});
     markDirty();
@@ -840,9 +833,9 @@ fn defaultOutbound() ?core.proxy.Outbound {
     };
 }
 
-/// Start carrying traffic. With sample data this only drives the simulated
-/// state machine; with real servers it starts the background service, or
-/// the in-window proxy where there is none.
+/// Start carrying traffic: the background service, or the in-window proxy
+/// where there is none. The screenshots' sample data only drives the
+/// simulated state machine.
 pub fn connect() void {
     if (state.demo) return engine.connect();
     // another VPN in the way is told about (and can be fixed) in either mode
@@ -1182,8 +1175,9 @@ fn onLink(ev: link_mod.Event) void {
         // the window was closed): bring it back, or give the traffic back
         // when there is nothing to carry it with
         .orphaned => {
-            if (service_on or engine.pending or state.demo) {
-                if (state.demo) if (link) |l| l.post(.stop);
+            if (service_on or engine.pending) return;
+            if (!state.hasExit() and !state.hasProtectedApps()) {
+                if (link) |l| l.post(.stop);
                 return;
             }
             want_on = true;
